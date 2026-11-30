@@ -131,6 +131,66 @@ class ModelRunner:
             generation_time_seconds=generation_time,
         )
 
+    def generate_batch(
+        self,
+        prompts: list[str],
+        *,
+        max_new_tokens: int,
+        temperature: float,
+    ) -> list[GenerationResult]:
+        """Generate one compatible batch of prompts in a single model call."""
+        if not prompts:
+            return []
+        if any(not prompt.strip() for prompt in prompts):
+            raise ValueError("prompt must contain at least one non-whitespace character")
+        if max_new_tokens < 1 or temperature < 0:
+            raise ValueError("invalid generation parameters")
+
+        padding_side = self.tokenizer.padding_side
+        if self.tokenizer.pad_token_id is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+        self.tokenizer.padding_side = "left"
+        try:
+            inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
+        finally:
+            self.tokenizer.padding_side = padding_side
+        prompt_lengths = inputs["attention_mask"].sum(dim=-1).tolist()
+        if any(length + max_new_tokens > self.config.max_model_len for length in prompt_lengths):
+            raise ValueError("prompt plus max_tokens exceeds max_model_len")
+
+        self._synchronize()
+        started = perf_counter()
+        pad_token_id = self.tokenizer.pad_token_id
+        if pad_token_id is None:
+            pad_token_id = self.tokenizer.eos_token_id
+        with torch.inference_mode():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=max_new_tokens,
+                do_sample=temperature > 0,
+                **({"temperature": temperature} if temperature > 0 else {}),
+                pad_token_id=pad_token_id,
+            )
+        self._synchronize()
+        elapsed = perf_counter() - started
+        padded_length = inputs["input_ids"].shape[-1]
+        results = []
+        for index, prompt_length in enumerate(prompt_lengths):
+            generated_ids = outputs[index, padded_length:]
+            count = int(generated_ids.numel())
+            if self.tokenizer.eos_token_id is not None:
+                eos_positions = (generated_ids == self.tokenizer.eos_token_id).nonzero()
+                if eos_positions.numel():
+                    count = int(eos_positions[0, 0]) + 1
+                    generated_ids = generated_ids[:count]
+            results.append(GenerationResult(
+                text=self.tokenizer.decode(generated_ids, skip_special_tokens=True),
+                prompt_tokens=int(prompt_length),
+                generated_tokens=count,
+                generation_time_seconds=elapsed,
+            ))
+        return results
+
     def stream(
         self,
         prompt: str,

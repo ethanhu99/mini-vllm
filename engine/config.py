@@ -10,3 +10,4 @@ class EngineConfig:
     dtype: str = "float16"
     max_model_len: int = 2048
     max_num_seqs: int = 8
+    batch_wait_seconds: float = 0.01
