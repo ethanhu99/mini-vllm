@@ -1,6 +1,6 @@
 # Roadmap
 
-- [ ] Single prompt → model → generated text baseline
+- [x] Single prompt → model → generated text baseline
 - [ ] Request and sequence lifecycle
 - [ ] FIFO scheduler
 - [ ] KV cache allocation and release
