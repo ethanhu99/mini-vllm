@@ -1,0 +1,695 @@
+{
+  "metadata": {
+    "captured_at_utc": "2026-11-30T22:34:26+00:00",
+    "commit": "ca7012459c16170aa9f7495b7f89a6645be1e1e6",
+    "gpu": "NVIDIA GeForce RTX 4080",
+    "nvidia_driver": "621.40",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "python": "3.11.18",
+    "torch_cuda": "13.2",
+    "packages": {
+      "torch": "2.15.0",
+      "transformers": "5.24.1",
+      "tokenizers": "0.23.3",
+      "huggingface-hub": "2.5.0",
+      "uvicorn": "0.55.0",
+      "fastapi": "0.165.0"
+    },
+    "engine": {
+      "model_name": "Qwen/Qwen2.5-1.5B-Instruct",
+      "device": "cuda",
+      "dtype": "float16",
+      "max_model_len": 2048,
+      "max_num_seqs": 8,
+      "batch_wait_seconds": 0.01
+    },
+    "model_and_tokenizer_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+    "model_load_ms": 6059.145,
+    "generation_eos_token_ids": [
+      151645,
+      151643
+    ],
+    "tokenizer_eos_token_id": 151645,
+    "max_new_tokens": 32,
+    "temperature": 0.0,
+    "warmup_rounds_per_mode": 2,
+    "timed_rounds_per_mode": 7,
+    "transport": "Uvicorn loopback HTTP POST /generate"
+  },
+  "summary": {
+    "sequential": {
+      "median_workload_ms": 1883.959,
+      "median_request_latency_ms": 477.619,
+      "median_output_tokens_per_second": 67.942
+    },
+    "microbatch": {
+      "median_workload_ms": 597.376,
+      "median_request_latency_ms": 594.299,
+      "median_output_tokens_per_second": 214.27
+    }
+  },
+  "matching_greedy_token_ids": {
+    "short": true,
+    "medium": true,
+    "long": true,
+    "punctuation": true
+  },
+  "fixtures": {
+    "short": {
+      "prompt": "Explain KV caching briefly.",
+      "prompt_token_ids": [
+        840,
+        20772,
+        84648,
+        47430,
+        26753,
+        13
+      ],
+      "sequential": {
+        "generated_token_ids": [
+          84648,
+          47430,
+          374,
+          264,
+          14762,
+          1483,
+          311,
+          7269,
+          279,
+          5068,
+          315,
+          1376,
+          19083,
+          10533,
+          553,
+          27572,
+          13814,
+          24758,
+          821,
+          304,
+          4938,
+          11,
+          4751,
+          1091,
+          389,
+          13364,
+          13,
+          1096,
+          6147,
+          369,
+          10596,
+          2615
+        ],
+        "text": " KV caching is a technique used to improve the performance of key-value stores by storing frequently accessed data in memory, rather than on disk. This allows for faster access"
+      },
+      "microbatch": {
+        "generated_token_ids": [
+          84648,
+          47430,
+          374,
+          264,
+          14762,
+          1483,
+          311,
+          7269,
+          279,
+          5068,
+          315,
+          1376,
+          19083,
+          10533,
+          553,
+          27572,
+          13814,
+          24758,
+          821,
+          304,
+          4938,
+          11,
+          4751,
+          1091,
+          389,
+          13364,
+          13,
+          1096,
+          6147,
+          369,
+          10596,
+          2615
+        ],
+        "text": " KV caching is a technique used to improve the performance of key-value stores by storing frequently accessed data in memory, rather than on disk. This allows for faster access"
+      }
+    },
+    "medium": {
+      "prompt": "A language model server handles multiple requests that arrive at different times. Explain how continuous batching lets a new request join while another finishes.",
+      "prompt_token_ids": [
+        32,
+        4128,
+        1614,
+        3538,
+        13469,
+        5248,
+        7388,
+        429,
+        17331,
+        518,
+        2155,
+        3039,
+        13,
+        81917,
+        1246,
+        19259,
+        84256,
+        15354,
+        264,
+        501,
+        1681,
+        5138,
+        1393,
+        2441,
+        33036,
+        13
+      ],
+      "sequential": {
+        "generated_token_ids": [
+          68967,
+          84256,
+          374,
+          264,
+          14762,
+          1483,
+          304,
+          4237,
+          5942,
+          11,
+          7945,
+          304,
+          279,
+          2266,
+          315,
+          5662,
+          6832,
+          4119,
+          1075,
+          1846,
+          1730,
+          389,
+          4128,
+          1614,
+          16293,
+          13,
+          1096,
+          1714,
+          6147,
+          369,
+          11050,
+          11589
+        ],
+        "text": " Continuous batching is a technique used in distributed systems, particularly in the context of machine learning models like those found on language model servers. This method allows for efficient handling"
+      },
+      "microbatch": {
+        "generated_token_ids": [
+          68967,
+          84256,
+          374,
+          264,
+          14762,
+          1483,
+          304,
+          4237,
+          5942,
+          11,
+          7945,
+          304,
+          279,
+          2266,
+          315,
+          5662,
+          6832,
+          4119,
+          1075,
+          1846,
+          1730,
+          389,
+          4128,
+          1614,
+          16293,
+          13,
+          1096,
+          1714,
+          6147,
+          369,
+          11050,
+          11589
+        ],
+        "text": " Continuous batching is a technique used in distributed systems, particularly in the context of machine learning models like those found on language model servers. This method allows for efficient handling"
+      }
+    },
+    "long": {
+      "prompt": "An inference server runs a decoder-only model on one GPU. The tokenizer converts incoming text into token IDs. The server processes each prompt during prefill and stores its keys and values. During decode, each active request uses that cache to generate one more token. Some requests have long prompts and short completions, while others have short prompts and long completions. Memory capacity limits how many requests can run together. Describe what the scheduler should measure to balance throughput against latency.",
+      "prompt_token_ids": [
+        2082,
+        44378,
+        3538,
+        8473,
+        264,
+        24551,
+        15382,
+        1614,
+        389,
+        825,
+        22670,
+        13,
+        576,
+        45958,
+        32722,
+        19393,
+        1467,
+        1119,
+        3950,
+        28360,
+        13,
+        576,
+        3538,
+        11364,
+        1817,
+        9934,
+        2337,
+        855,
+        7559,
+        323,
+        10533,
+        1181,
+        6894,
+        323,
+        2750,
+        13,
+        11954,
+        16895,
+        11,
+        1817,
+        4541,
+        1681,
+        5711,
+        429,
+        6500,
+        311,
+        6923,
+        825,
+        803,
+        3950,
+        13,
+        4329,
+        7388,
+        614,
+        1293,
+        50932,
+        323,
+        2805,
+        3459,
+        908,
+        11,
+        1393,
+        3800,
+        614,
+        2805,
+        50932,
+        323,
+        1293,
+        3459,
+        908,
+        13,
+        13850,
+        8654,
+        13388,
+        1246,
+        1657,
+        7388,
+        646,
+        1598,
+        3786,
+        13,
+        60785,
+        1128,
+        279,
+        28809,
+        1265,
+        6629,
+        311,
+        8172,
+        63762,
+        2348,
+        39270,
+        13
+      ],
+      "sequential": {
+        "generated_token_ids": [
+          2014,
+          8172,
+          63762,
+          2348,
+          39270,
+          304,
+          458,
+          44378,
+          3538,
+          4303,
+          264,
+          24551,
+          15382,
+          1614,
+          448,
+          264,
+          45958,
+          323,
+          47430,
+          16953,
+          11,
+          498,
+          1184,
+          311,
+          2908,
+          3807,
+          1376,
+          9363,
+          1447,
+          16,
+          13,
+          3070
+        ],
+        "text": " To balance throughput against latency in an inference server running a decoder-only model with a tokenizer and caching mechanism, you need to consider several key factors:\n\n1. **"
+      },
+      "microbatch": {
+        "generated_token_ids": [
+          2014,
+          8172,
+          63762,
+          2348,
+          39270,
+          304,
+          458,
+          44378,
+          3538,
+          4303,
+          264,
+          24551,
+          15382,
+          1614,
+          448,
+          264,
+          45958,
+          323,
+          47430,
+          16953,
+          11,
+          498,
+          1184,
+          311,
+          2908,
+          3807,
+          1376,
+          9363,
+          1447,
+          16,
+          13,
+          3070
+        ],
+        "text": " To balance throughput against latency in an inference server running a decoder-only model with a tokenizer and caching mechanism, you need to consider several key factors:\n\n1. **"
+      }
+    },
+    "punctuation": {
+      "prompt": "Continue this numbered list of colors:\n1. Red\n2. Green\n3. Blue\n4.",
+      "prompt_token_ids": [
+        23526,
+        419,
+        48826,
+        1140,
+        315,
+        7987,
+        510,
+        16,
+        13,
+        3731,
+        198,
+        17,
+        13,
+        7840,
+        198,
+        18,
+        13,
+        8697,
+        198,
+        19,
+        13
+      ],
+      "sequential": {
+        "generated_token_ids": [
+          25462,
+          198,
+          20,
+          13,
+          21958,
+          271,
+          3838,
+          1894,
+          4041,
+          1283,
+          13753,
+          389,
+          279,
+          47613,
+          19745,
+          30,
+          576,
+          1894,
+          429,
+          4041,
+          1283,
+          13753,
+          389,
+          279,
+          47613,
+          19745,
+          374,
+          6176,
+          13,
+          1096,
+          8500,
+          11017
+        ],
+        "text": " Yellow\n5. Orange\n\nWhat color comes after yellow on the rainbow spectrum? The color that comes after yellow on the rainbow spectrum is green. This sequence follows"
+      },
+      "microbatch": {
+        "generated_token_ids": [
+          25462,
+          198,
+          20,
+          13,
+          21958,
+          271,
+          3838,
+          1894,
+          4041,
+          1283,
+          13753,
+          389,
+          279,
+          47613,
+          19745,
+          30,
+          576,
+          1894,
+          429,
+          4041,
+          1283,
+          13753,
+          389,
+          279,
+          47613,
+          19745,
+          374,
+          6176,
+          13,
+          1096,
+          8500,
+          11017
+        ],
+        "text": " Yellow\n5. Orange\n\nWhat color comes after yellow on the rainbow spectrum? The color that comes after yellow on the rainbow spectrum is green. This sequence follows"
+      }
+    }
+  },
+  "runs": {
+    "sequential": [
+      {
+        "workload_ms": 1883.959,
+        "request_latency_ms": {
+          "short": 388.38,
+          "medium": 477.425,
+          "long": 535.916,
+          "punctuation": 478.354
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 67.942
+      },
+      {
+        "workload_ms": 1861.573,
+        "request_latency_ms": {
+          "short": 461.856,
+          "medium": 450.439,
+          "long": 448.506,
+          "punctuation": 496.328
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 68.759
+      },
+      {
+        "workload_ms": 1961.17,
+        "request_latency_ms": {
+          "short": 485.18,
+          "medium": 489.744,
+          "long": 495.049,
+          "punctuation": 487.069
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 65.267
+      },
+      {
+        "workload_ms": 1942.951,
+        "request_latency_ms": {
+          "short": 459.193,
+          "medium": 521.857,
+          "long": 479.835,
+          "punctuation": 477.813
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 65.879
+      },
+      {
+        "workload_ms": 2166.295,
+        "request_latency_ms": {
+          "short": 519.456,
+          "medium": 522.545,
+          "long": 545.835,
+          "punctuation": 573.472
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 59.087
+      },
+      {
+        "workload_ms": 1778.522,
+        "request_latency_ms": {
+          "short": 449.479,
+          "medium": 462.919,
+          "long": 431.211,
+          "punctuation": 431.081
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 71.97
+      },
+      {
+        "workload_ms": 1815.684,
+        "request_latency_ms": {
+          "short": 451.897,
+          "medium": 429.474,
+          "long": 457.8,
+          "punctuation": 472.095
+        },
+        "microbatch_sizes": [],
+        "output_tokens_per_second": 70.497
+      }
+    ],
+    "microbatch": [
+      {
+        "workload_ms": 597.376,
+        "request_latency_ms": {
+          "short": 594.211,
+          "medium": 593.445,
+          "long": 594.264,
+          "punctuation": 593.504
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 214.27
+      },
+      {
+        "workload_ms": 597.081,
+        "request_latency_ms": {
+          "short": 594.334,
+          "medium": 594.375,
+          "long": 594.099,
+          "punctuation": 593.908
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 214.376
+      },
+      {
+        "workload_ms": 595.794,
+        "request_latency_ms": {
+          "short": 592.986,
+          "medium": 592.511,
+          "long": 592.017,
+          "punctuation": 591.437
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 214.839
+      },
+      {
+        "workload_ms": 847.048,
+        "request_latency_ms": {
+          "short": 843.265,
+          "medium": 843.519,
+          "long": 843.879,
+          "punctuation": 842.934
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 151.113
+      },
+      {
+        "workload_ms": 601.148,
+        "request_latency_ms": {
+          "short": 596.219,
+          "medium": 598.051,
+          "long": 599.837,
+          "punctuation": 598.421
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 212.926
+      },
+      {
+        "workload_ms": 668.919,
+        "request_latency_ms": {
+          "short": 666.391,
+          "medium": 666.774,
+          "long": 666.175,
+          "punctuation": 665.892
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 191.353
+      },
+      {
+        "workload_ms": 589.142,
+        "request_latency_ms": {
+          "short": 586.319,
+          "medium": 585.526,
+          "long": 584.744,
+          "punctuation": 585.436
+        },
+        "microbatch_sizes": [
+          4
+        ],
+        "output_tokens_per_second": 217.265
+      }
+    ]
+  }
+}
