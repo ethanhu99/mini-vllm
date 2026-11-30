@@ -10,9 +10,13 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends python3.11 python3-pip \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml README.md ./
-COPY src ./src
+COPY api ./api
+COPY engine ./engine
+COPY cache ./cache
+COPY monitoring ./monitoring
+COPY configs ./configs
 RUN python3.11 -m pip install --no-cache-dir --upgrade pip \
     && python3.11 -m pip install --no-cache-dir .
 
 EXPOSE 8000
-CMD ["python3.11", "-m", "uvicorn", "mini_vllm.api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python3.11", "-m", "uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000"]

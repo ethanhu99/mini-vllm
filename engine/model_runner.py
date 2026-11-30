@@ -8,7 +8,7 @@ from time import perf_counter
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from mini_vllm.config import EngineConfig
+from engine.config import EngineConfig
 
 
 @dataclass(frozen=True, slots=True)

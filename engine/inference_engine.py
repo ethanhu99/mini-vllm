@@ -1,10 +1,10 @@
 """High-level interface for the initial single-request inference path."""
 
-from mini_vllm.config import EngineConfig
-from mini_vllm.model_runner.model_runner import GenerationResult, ModelRunner
+from engine.config import EngineConfig
+from engine.model_runner import GenerationResult, ModelRunner
 
 
-class LLMEngine:
+class InferenceEngine:
     """Owns the model runner and exposes prompt-to-completion generation."""
 
     def __init__(self, config: EngineConfig | None = None) -> None:
@@ -28,3 +28,6 @@ class LLMEngine:
             max_new_tokens=max_new_tokens,
             temperature=temperature,
         )
+
+
+LLMEngine = InferenceEngine

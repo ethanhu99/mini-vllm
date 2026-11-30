@@ -1,9 +1,9 @@
 import pytest
 import torch
+import engine.model_runner as model_runner_module
 
-from mini_vllm.config import EngineConfig
-from mini_vllm.engine.llm_engine import LLMEngine
-from mini_vllm.model_runner import model_runner as model_runner_module
+from engine.config import EngineConfig
+from engine.inference_engine import InferenceEngine
 
 
 class FakeBatch(dict):
@@ -67,7 +67,7 @@ def fake_backend(monkeypatch):
 
 
 def build_engine():
-    return LLMEngine(EngineConfig(model_name="tiny-local-test", device="cpu"))
+    return InferenceEngine(EngineConfig(model_name="tiny-local-test", device="cpu"))
 
 
 def test_engine_loads_backend_and_generates_completion(fake_backend):

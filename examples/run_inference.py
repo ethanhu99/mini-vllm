@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 
-from mini_vllm.config import EngineConfig
-from mini_vllm.engine.llm_engine import LLMEngine
+from engine.config import EngineConfig
+from engine.inference_engine import InferenceEngine
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,7 +21,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    engine = LLMEngine(
+    engine = InferenceEngine(
         EngineConfig(model_name=args.model, device=args.device, dtype=args.dtype)
     )
     result = engine.generate(

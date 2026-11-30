@@ -14,7 +14,6 @@ source .venv/bin/activate
 python -m pip install --upgrade pip
 # Install the CUDA-enabled PyTorch wheel selected for this machine before the project.
 python -m pip install -e ".[dev]"
-cp .env.example .env
 ```
 
 Check that PyTorch sees the GPU with `python -c "import torch; print(torch.cuda.is_available())"`. The project uses the CUDA runtime supplied by the selected PyTorch build; a separate CUDA Toolkit is only needed later for compiling custom CUDA code.
@@ -37,9 +36,12 @@ You can select another model/device or adjust generation with `--model`, `--devi
 
 ## Project map
 
-- `src/mini_vllm/`: inference engine and HTTP API.
-- `benchmarks/`: repeatable latency and throughput experiments.
-- `configs/`: example runtime settings.
+- `api/`: FastAPI app, routes, and schemas.
+- `engine/`: model runner, inference engine, request state, scheduler, and sampling.
+- `cache/`: KV cache, block manager, and block table.
+- `benchmarks/`: benchmark, load test, and results helpers.
+- `monitoring/`: metrics and dashboard client.
+- `configs/model_config.yaml`: example runtime settings.
 - `docs/`: design notes and implementation milestones.
 - `examples/`: small client examples.
 - `tests/`: reserved for unit and integration coverage as components are implemented.
