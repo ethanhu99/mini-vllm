@@ -1,7 +1,9 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
-import engine.model_runner as model_runner_module
 
+import engine.model_runner as model_runner_module
 from engine.config import EngineConfig
 from engine.inference_engine import InferenceEngine
 
@@ -32,11 +34,36 @@ class FakeModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.generation_args = None
+        self.generation_config = SimpleNamespace(eos_token_id=[0, 5], repetition_penalty=1.1)
 
     def generate(self, input_ids, **kwargs):
         self.generation_args = kwargs
         new_tokens = torch.tensor([[4, 5]], device=input_ids.device)
         return torch.cat((input_ids, new_tokens), dim=-1)
+
+    def forward(
+        self,
+        input_ids,
+        attention_mask,
+        use_cache,
+        return_dict,
+        past_key_values=None,
+        position_ids=None,
+    ):
+        assert use_cache and return_dict
+        if past_key_values is None:
+            history = input_ids
+        else:
+            cached_ids = past_key_values[0][0]
+            assert position_ids.tolist() == [[cached_ids.shape[1]]]
+            history = torch.cat((cached_ids, input_ids), dim=-1)
+        assert attention_mask.tolist() == [[1] * history.shape[1]]
+
+        last_token = input_ids[0, -1].item()
+        logits = torch.zeros((1, input_ids.shape[1], 8))
+        logits[0, -1, last_token] = 10
+        logits[0, -1, last_token + 1] = 9.5
+        return SimpleNamespace(logits=logits, past_key_values=((history,),))
 
 
 @pytest.fixture
@@ -103,3 +130,43 @@ def test_engine_rejects_empty_prompt(fake_backend):
 
     with pytest.raises(ValueError, match="prompt"):
         engine.generate("   ")
+
+
+def test_decode_step_keeps_each_request_cache_independent(fake_backend):
+    runner = build_engine().model_runner
+    first_logits, first = runner.prefill([1, 2, 3])
+    second_logits, second = runner.prefill([1, 2])
+
+    assert first_logits.shape == second_logits.shape == (8,)
+    assert first_logits.argmax().item() == 3
+    assert second_logits.argmax().item() == 2
+    assert runner.decode_step(first, 4).argmax().item() == 4
+    assert first.num_cached_tokens == 4
+    assert first.cache[0][0].tolist() == [[1, 2, 3, 4]]
+    assert second.num_cached_tokens == 2
+    assert second.cache[0][0].tolist() == [[1, 2]]
+    assert runner.decode_step(second, 3).argmax().item() == 3
+    assert second.cache[0][0].tolist() == [[1, 2, 3]]
+
+
+def test_generate_greedy_applies_repetition_penalty_and_configured_eos(fake_backend):
+    runner = build_engine().model_runner
+
+    assert runner.generate_greedy_token_ids([1, 2, 3], max_new_tokens=1) == [4]
+    assert runner.generate_greedy_token_ids([1, 2, 3], max_new_tokens=4) == [4, 5]
+
+
+def test_step_runner_checks_context_limit(fake_backend):
+    runner = build_engine().model_runner
+    runner.config.max_model_len = 2
+
+    for prompt in ([], [1, 2, 3]):
+        with pytest.raises(ValueError, match="prompt token count"):
+            runner.prefill(prompt)
+    with pytest.raises(ValueError, match="exceeds max_model_len"):
+        runner.generate_greedy_token_ids([1, 2], max_new_tokens=1)
+
+    _, state = runner.prefill([1])
+    runner.decode_step(state, 2)
+    with pytest.raises(ValueError, match="exceed max_model_len"):
+        runner.decode_step(state, 3)

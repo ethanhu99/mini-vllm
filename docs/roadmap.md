@@ -71,6 +71,8 @@ For the original six-week cadence, use week 1 to reproduce the model and capture
 2. Add `prefill` and `decode_step` to `ModelRunner` using direct model forwards under inference mode. Prefill processes the prompt, populates the cache, and returns logits for the first generated token. Each decode step consumes the previous sampled token, appends its K/V, and returns logits for the next token. Use greedy selection first. Pin the Transformers version while implementing the chosen model's cache, position, and mask contract. [Transformers cache explanation](https://huggingface.co/docs/transformers/main/en/cache_explanation)
 3. Start with independent per-request Transformers cache state. For a first batched decode implementation, pack histories into a padded batch, build attention masks and per-row positions for different history lengths, then unpack each result back to its request. Track this temporary packing cost in benchmarks. Verify single-request logits and generated IDs first, then mixed-length batches. Use a numerical tolerance for logits and investigate token differences near ties. Match the reference's EOS and generation configuration.
 
+The single-request step runner was verified on the RTX 4080 with Transformers 5.24.1 and the pinned Qwen revision in the [baseline capture](../benchmarks/qwen-rtx4080-baseline.json). It reproduced all 128 greedy token IDs across the four prompts, including Qwen's configured repetition penalty.
+
 ### Share one worker between both API paths
 
 ```mermaid

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from inspect import signature
 from threading import Event, Thread
 from time import perf_counter
 
@@ -11,10 +12,12 @@ import torch
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    RepetitionPenaltyLogitsProcessor,
     StoppingCriteria,
     StoppingCriteriaList,
     TextIteratorStreamer,
 )
+from transformers.cache_utils import Cache
 
 from engine.config import EngineConfig
 
@@ -33,6 +36,14 @@ class GenerationResult:
         if self.generation_time_seconds <= 0:
             return 0.0
         return self.generated_tokens / self.generation_time_seconds
+
+
+@dataclass(slots=True)
+class DecodeState:
+    """Transformers cache and next input position for one unpadded request."""
+
+    cache: Cache | tuple[tuple[torch.Tensor, ...], ...]
+    num_cached_tokens: int
 
 
 class _CancellationStoppingCriteria(StoppingCriteria):
@@ -76,9 +87,93 @@ class ModelRunner:
             config.model_name,
             torch_dtype=dtype,
         ).to(self.device)
+        forward_parameters = signature(self.model.forward).parameters
+        self._cache_argument = "cache" if "cache" in forward_parameters else "past_key_values"
+        self._prefill_options = {"logits_to_keep": 1} if "logits_to_keep" in forward_parameters else {}
         self.model.eval()
         self._synchronize()
         self.model_load_time_seconds = perf_counter() - load_start
+
+    @torch.inference_mode()
+    def prefill(self, prompt_token_ids: Sequence[int]) -> tuple[torch.Tensor, DecodeState]:
+        """Cache the prompt and return its next-token logits and fresh request state."""
+        num_tokens = len(prompt_token_ids)
+        if not 1 <= num_tokens <= self.config.max_model_len:
+            raise ValueError("prompt token count must be between 1 and max_model_len")
+
+        input_ids = torch.tensor([list(prompt_token_ids)], dtype=torch.long, device=self.device)
+        output = self.model(
+            input_ids=input_ids,
+            attention_mask=torch.ones_like(input_ids),
+            use_cache=True,
+            return_dict=True,
+            **self._prefill_options,
+        )
+        state = DecodeState(self._read_cache(output), num_tokens)
+        # Some models return every prompt logit. Keep only the final row alive.
+        return output.logits[0, -1].clone(), state
+
+    @torch.inference_mode()
+    def decode_step(self, state: DecodeState, token_id: int) -> torch.Tensor:
+        """Append a sampled token to the request's cache and predict the next token."""
+        position = state.num_cached_tokens
+        if position >= self.config.max_model_len:
+            raise ValueError("decode step would exceed max_model_len")
+
+        output = self.model(
+            input_ids=torch.tensor([[token_id]], dtype=torch.long, device=self.device),
+            attention_mask=torch.ones((1, position + 1), dtype=torch.long, device=self.device),
+            position_ids=torch.tensor([[position]], dtype=torch.long, device=self.device),
+            use_cache=True,
+            return_dict=True,
+            **{self._cache_argument: state.cache},
+        )
+        state.cache = self._read_cache(output)
+        state.num_cached_tokens += 1
+        return output.logits[0, -1]
+
+    @torch.inference_mode()
+    def generate_greedy_token_ids(
+        self, prompt_token_ids: Sequence[int], *, max_new_tokens: int
+    ) -> list[int]:
+        """Drive single-request Qwen decoding with the configured repetition and EOS rules."""
+        if max_new_tokens < 1:
+            raise ValueError("max_new_tokens must be at least 1")
+        if len(prompt_token_ids) + max_new_tokens > self.config.max_model_len:
+            raise ValueError("prompt plus max_tokens exceeds max_model_len")
+
+        logits, state = self.prefill(prompt_token_ids)
+        config = self.model.generation_config
+        eos_ids = config.eos_token_id
+        if isinstance(eos_ids, int):
+            eos_ids = [eos_ids]
+        penalty = config.repetition_penalty
+        penalize_repetition = (
+            RepetitionPenaltyLogitsProcessor(penalty) if penalty not in (None, 1.0) else None
+        )
+
+        output_ids: list[int] = []
+        for step in range(max_new_tokens):
+            scores = logits.float()
+            if penalize_repetition is not None:
+                history = torch.tensor(
+                    [list(prompt_token_ids) + output_ids], dtype=torch.long, device=self.device
+                )
+                scores = penalize_repetition(history, scores.unsqueeze(0))[0]
+            token_id = int(scores.argmax().item())
+            output_ids.append(token_id)
+            if token_id in (eos_ids or ()) or step + 1 == max_new_tokens:
+                break
+            logits = self.decode_step(state, token_id)
+        return output_ids
+
+    def _read_cache(self, output) -> Cache | tuple[tuple[torch.Tensor, ...], ...]:
+        cache = getattr(output, "cache", None)
+        if cache is None:
+            cache = getattr(output, "past_key_values", None)
+        if cache is None:
+            raise RuntimeError("model did not return a KV cache with use_cache=True")
+        return cache
 
     def generate(
         self,

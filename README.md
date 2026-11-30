@@ -59,8 +59,8 @@ For streaming, add `-N` and use `/generate/stream` with the same JSON body.
 - `benchmarks/`: benchmark, load test, and results helpers.
 - `monitoring/`: metrics and dashboard client.
 - `configs/model_config.yaml`: example runtime settings.
-- `docs/`: design notes and implementation milestones.
+- `docs/`: [architecture and request lifecycle diagrams](docs/architecture.md) and [implementation roadmap](docs/roadmap.md).
 - `examples/`: small client examples.
 - `tests/`: reserved for unit and integration coverage as components are implemented.
 
-Model weights and benchmark results are local data and are intentionally ignored by Git. See `docs/architecture.md` for module responsibilities. Docker is an optional packaging step; the initial `Dockerfile` is a starting point and requires GPU-enabled Docker support on the host.
+Model weights and benchmark results are local data and are intentionally ignored by Git. Docker is an optional packaging step; the initial `Dockerfile` is a starting point and requires GPU-enabled Docker support on the host.
