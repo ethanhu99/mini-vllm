@@ -1,0 +1,12 @@
+# Runtime dependencies. PyTorch must match the CUDA setup on the host; use the
+# official PyTorch selector if you need a specific CUDA wheel for your GPU.
+torch>=2.5
+fastapi>=0.110
+uvicorn[standard]>=0.27
+transformers>=4.45
+safetensors>=0.4
+
+# Development tools
+pytest>=8.0
+ruff>=0.6
+mypy>=1.11

@@ -1,0 +1,5 @@
+model: Qwen/Qwen2.5-1.5B-Instruct
+device: cuda
+dtype: float16
+max_model_len: 2048
+max_num_seqs: 8

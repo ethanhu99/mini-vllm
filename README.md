@@ -1,0 +1,47 @@
+# MiniVLLM
+
+An educational LLM inference server built in small, inspectable steps. The goal is to understand request scheduling, batching, KV-cache management, GPU execution, and serving—not to reproduce all of vLLM.
+
+## Development environment
+
+Use **WSL2 + Ubuntu 22.04** on Windows, with Python 3.11. Develop and run directly in WSL first; add Docker once the local inference path works. Keep the checkout in the WSL Linux filesystem (for example, `~/projects/mini-vllm`).
+
+The NVIDIA Windows driver provides GPU access inside WSL. Do not install a separate Linux display driver in WSL. Install a CUDA-enabled PyTorch build appropriate for your driver from the [official PyTorch selector](https://pytorch.org/get-started/locally/), then install this project:
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+# Install the CUDA-enabled PyTorch wheel selected for this machine before the project.
+python -m pip install -e ".[dev]"
+cp .env.example .env
+```
+
+Check that PyTorch sees the GPU with `python -c "import torch; print(torch.cuda.is_available())"`. The project uses the CUDA runtime supplied by the selected PyTorch build; a separate CUDA Toolkit is only needed later for compiling custom CUDA code.
+
+Install a CUDA-enabled PyTorch build using the official selector before installing the project. Then run a prompt (the first launch downloads model weights from Hugging Face):
+
+```bash
+python examples/run_inference.py "Explain KV caching in one paragraph."
+```
+
+You can select another model/device or adjust generation with `--model`, `--device`, `--dtype`, `--max-new-tokens`, and `--temperature`. Use `--device cpu --dtype float32` for a CPU smoke run. The baseline reports model load time and total generation time; generation time covers prompt processing and token generation, so the displayed tokens/second is generated tokens divided by that total.
+
+## Next milestones
+
+1. Add a request/sequence representation and a simple FIFO scheduler.
+2. Add a baseline KV cache, then block-based allocation and reuse.
+3. Batch active sequences and implement continuous scheduling.
+4. Expose generation through the API and add streaming.
+5. Measure time to first token, throughput under concurrency, and GPU memory.
+
+## Project map
+
+- `src/mini_vllm/`: inference engine and HTTP API.
+- `benchmarks/`: repeatable latency and throughput experiments.
+- `configs/`: example runtime settings.
+- `docs/`: design notes and implementation milestones.
+- `examples/`: small client examples.
+- `tests/`: reserved for unit and integration coverage as components are implemented.
+
+Model weights and benchmark results are local data and are intentionally ignored by Git. See `docs/architecture.md` for module responsibilities. Docker is an optional packaging step; the initial `Dockerfile` is a starting point and requires GPU-enabled Docker support on the host.
