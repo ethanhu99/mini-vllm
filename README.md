@@ -26,13 +26,30 @@ python examples/run_inference.py "Explain KV caching in one paragraph."
 
 You can select another model/device or adjust generation with `--model`, `--device`, `--dtype`, `--max-new-tokens`, and `--temperature`. Use `--device cpu --dtype float32` for a CPU smoke run. The baseline reports model load time and total generation time; generation time covers prompt processing and token generation, so the displayed tokens/second is generated tokens divided by that total.
 
+## Inference API
+
+Start the FastAPI server from the project root:
+
+```bash
+uvicorn api.server:app --host 0.0.0.0 --port 8000
+```
+
+The model loads on the first generation request. Use `POST /generate` for a complete response, `POST /generate/stream` for server-sent text events, `GET /health` for the process health check, and `GET /metrics` for request/token counters and CUDA memory. Generation requests accept `prompt`, `max_tokens`, `temperature`, and optional `timeout_seconds`.
+
+```bash
+curl http://localhost:8000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Explain KV caching briefly.","max_tokens":64}'
+```
+
+For streaming, add `-N` and use `/generate/stream` with the same JSON body.
+
 ## Next milestones
 
 1. Add a request/sequence representation and a simple FIFO scheduler.
 2. Add a baseline KV cache, then block-based allocation and reuse.
 3. Batch active sequences and implement continuous scheduling.
-4. Expose generation through the API and add streaming.
-5. Measure time to first token, throughput under concurrency, and GPU memory.
+4. Measure time to first token, throughput under concurrency, and GPU memory.
 
 ## Project map
 

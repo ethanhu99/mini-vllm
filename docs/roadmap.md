@@ -6,7 +6,7 @@
 - [ ] KV cache allocation and release
 - [ ] Batched model execution
 - [ ] Continuous batching
-- [ ] FastAPI generation endpoint
-- [ ] Streaming responses
+- [x] FastAPI generation endpoint
+- [x] Streaming responses
 - [ ] Benchmark harness and documented measurements
 - [ ] Optional Docker runtime with GPU passthrough
