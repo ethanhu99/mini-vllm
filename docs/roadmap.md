@@ -94,6 +94,8 @@ flowchart LR
 4. Use a fake runner and synchronization events for the defining regression test. Fill both slots with A and B. Submit C after decoding begins. Finish B early, then prove C is admitted and produces a token while A is still decoding. Repeat with an SSE request sharing the same worker, different token limits, cancellation in both queue and decode, and a simulated runner failure. Verify each result stays attached to its request ID.
 5. Select the step runner through an internal configuration setting during development. Switch the default API backend after the cache and sampling milestones pass, including parity for greedy requests and support for the existing positive-temperature requests.
 
+`MINI_VLLM_BACKEND=continuous` now enables the shared worker for both routes. The slot-refill regression observes a late SSE request emitting text while a longer JSON request is still active. Qwen on the RTX 4080 reproduced the saved greedy tokens over both routes. The GPU block pool is the next step before the default backend cutover. [Shared worker tests](../tests/test_continuous_engine.py)
+
 **Done when** traces show mid-generation slot refill and a single shared worker serves both API modes. A real-GPU test with mixed lengths matches the greedy reference on the fixed fixtures.
 
 ## 4. Put the KV cache on an engine-managed block pool

@@ -13,6 +13,7 @@ from time import perf_counter
 import torch
 from huggingface_hub import snapshot_download
 
+from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
 from engine import model_runner
 from engine.config import EngineConfig
 from engine.model_runner import ModelRunner
@@ -24,17 +25,18 @@ MODES = ("independent", "mixed_length_batch")
 
 def measure_round(runner, prompts, steps, mode):
     states = [runner.prefill(prompt)[1] for prompt in prompts]
-    torch.cuda.synchronize(runner.device)
-    started = perf_counter()
-    for token_ids in steps:
-        requests = zip(states, token_ids, strict=True)
-        if mode == "mixed_length_batch":
-            runner.decode_batch(list(requests))
-        else:
-            for state, token_id in requests:
-                runner.decode_step(state, token_id)
-    torch.cuda.synchronize(runner.device)
-    return 1_000 * (perf_counter() - started)
+    with measure_gpu_memory(runner.device) as memory:
+        started = perf_counter()
+        for token_ids in steps:
+            requests = zip(states, token_ids, strict=True)
+            if mode == "mixed_length_batch":
+                runner.decode_batch(list(requests))
+            else:
+                for state, token_id in requests:
+                    runner.decode_step(state, token_id)
+        torch.cuda.synchronize(runner.device)
+        elapsed_ms = 1_000 * (perf_counter() - started)
+    return elapsed_ms, memory
 
 
 def main() -> None:
@@ -64,12 +66,14 @@ def main() -> None:
     )
     runner = ModelRunner(config)
     samples = {mode: [] for mode in MODES}
+    memory_samples = {mode: [] for mode in MODES}
     for index in range(WARMUP_ROUNDS + args.rounds):
         order = MODES if index % 2 == 0 else reversed(MODES)
         for mode in order:
-            elapsed_ms = measure_round(runner, prompts, steps, mode)
+            elapsed_ms, memory = measure_round(runner, prompts, steps, mode)
             if index >= WARMUP_ROUNDS:
                 samples[mode].append(round(elapsed_ms, 3))
+                memory_samples[mode].append(memory)
 
     token_positions = len(prompts) * len(steps)
     summary = {}
@@ -79,6 +83,7 @@ def main() -> None:
             "median_round_ms": round(median_ms, 3),
             "median_ms_per_four_request_step": round(median_ms / len(steps), 3),
             "decode_positions_per_second": round(1_000 * token_positions / median_ms, 2),
+            "gpu_memory": summarize_gpu_memory(memory_samples[mode]),
         }
 
     result = {
@@ -106,6 +111,7 @@ def main() -> None:
         "decode_positions_per_round": token_positions,
         "measurement": "CPU wall time bracketed by CUDA synchronization; prefill excluded",
         "samples_ms": samples,
+        "gpu_memory_samples": memory_samples,
         "summary": summary,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)

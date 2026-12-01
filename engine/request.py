@@ -1,7 +1,13 @@
 """Per-request generation state."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from engine.model_runner import DecodeState
 
 
 class RequestStatus(Enum):
@@ -9,6 +15,7 @@ class RequestStatus(Enum):
     RUNNING = auto()
     FINISHED = auto()
     FAILED = auto()
+
 
 @dataclass(slots=True)
 class InferenceRequest:
@@ -19,6 +26,10 @@ class InferenceRequest:
     prompt: str = ""
     max_tokens: int = 128
     temperature: float = 0.0
+    deadline: float | None = None
+    # An admitted request is in prefill until its decode state is available.
+    decode_state: DecodeState | None = None
+    finish_reason: str | None = None
 
     def start(self) -> None:
         if self.status is not RequestStatus.WAITING:
@@ -29,7 +40,7 @@ class InferenceRequest:
         if self.status is not RequestStatus.RUNNING:
             raise ValueError(f"cannot finish sequence in {self.status.name} state")
         self.status = RequestStatus.FINISHED
-        
+
     def fail(self) -> None:
         """Mark a queued or running request as failed."""
         if self.status not in (RequestStatus.WAITING, RequestStatus.RUNNING):

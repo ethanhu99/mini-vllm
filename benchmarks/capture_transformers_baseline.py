@@ -15,6 +15,8 @@ import torch
 from huggingface_hub import snapshot_download
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
+
 REFERENCE = Path(__file__).with_name("qwen-rtx4080-baseline.json")
 
 
@@ -86,7 +88,12 @@ def main() -> None:
     max_new_tokens = metadata["max_new_tokens"]
     for _ in range(warmup):
         measure_round(model, tokenizer, fixtures, max_new_tokens)
-    runs = [measure_round(model, tokenizer, fixtures, max_new_tokens) for _ in range(rounds)]
+    runs = []
+    for _ in range(rounds):
+        with measure_gpu_memory(model.device) as memory:
+            run = measure_round(model, tokenizer, fixtures, max_new_tokens)
+        run["gpu_memory"] = memory
+        runs.append(run)
     summary = {
         "median_workload_ms": round(median(run["workload_ms"] for run in runs), 3),
         "median_request_latency_ms": round(
@@ -95,6 +102,7 @@ def main() -> None:
         "median_output_tokens_per_second": round(
             median(run["output_tokens_per_second"] for run in runs), 3
         ),
+        "gpu_memory": summarize_gpu_memory(run["gpu_memory"] for run in runs),
     }
     result = {
         "metadata": {

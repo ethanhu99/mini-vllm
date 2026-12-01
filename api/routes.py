@@ -4,21 +4,34 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from functools import partial
+from os import getenv
 from threading import Event, Lock
-from time import perf_counter
+from time import monotonic, perf_counter
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Request as FastAPIRequest
+from fastapi import APIRouter, HTTPException
+from fastapi import Request as FastAPIRequest
 from fastapi.responses import StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from api.schemas import GenerateRequest, GenerateResponse
 from engine.config import EngineConfig
+from engine.continuous_engine import (
+    ContinuousInferenceEngine,
+    GenerationHandle,
+    GenerationQueueFull,
+    SlowStreamConsumer,
+)
 from engine.inference_engine import InferenceEngine
+from engine.model_runner import GenerationResult
+from engine.request import InferenceRequest
 from monitoring.metrics import Metrics
 
 router = APIRouter()
 _engine_lock = Lock()
+logger = logging.getLogger(__name__)
 
 
 async def _run_in_thread(func, *args, **kwargs):
@@ -26,13 +39,32 @@ async def _run_in_thread(func, *args, **kwargs):
     return await loop.run_in_executor(None, partial(func, *args, **kwargs))
 
 
-def _get_engine(app) -> InferenceEngine:
+def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
     """Load the configured model once, on the first inference request."""
-    if app.state.engine is None:
-        with _engine_lock:
-            if app.state.engine is None:
-                app.state.engine = InferenceEngine(EngineConfig())
-    return app.state.engine
+    engine = app.state.engine
+    if engine is not None:
+        return engine
+    with _engine_lock:
+        if getattr(app.state, "closing", False):
+            raise RuntimeError("application is shutting down")
+        if app.state.engine is None:
+            backend = getenv("MINI_VLLM_BACKEND", "microbatch")
+            implementations = {
+                "microbatch": InferenceEngine,
+                "continuous": ContinuousInferenceEngine,
+            }
+            app.state.engine = implementations[backend](EngineConfig())
+        return app.state.engine
+
+
+def close_continuous_worker(app) -> None:
+    # An in-flight lazy load can outlive the HTTP task that started it.
+    with _engine_lock:
+        engine = app.state.engine
+        if not isinstance(engine, ContinuousInferenceEngine):
+            return
+        app.state.engine = None
+    engine.close()
 
 
 def _get_metrics(app) -> Metrics:
@@ -43,6 +75,44 @@ def _get_metrics(app) -> Metrics:
 
 def _record_failure(app, started: float) -> None:
     _get_metrics(app).record(perf_counter() - started, failed=True)
+
+
+def _submit_continuous(
+    engine: ContinuousInferenceEngine,
+    payload: GenerateRequest,
+    request_id: str,
+    cancellation: Event,
+    *,
+    stream: bool = False,
+) -> GenerationHandle:
+    timeout = payload.timeout_seconds
+    request = InferenceRequest(
+        request_id=request_id,
+        prompt=payload.prompt,
+        max_tokens=payload.max_tokens,
+        temperature=payload.temperature,
+        deadline=None if timeout is None else monotonic() + timeout,
+    )
+    return engine.submit(request, cancellation, stream=stream)
+
+
+async def _await_completion(handle: GenerationHandle, request: FastAPIRequest) -> GenerationResult:
+    async def wait_for_disconnect() -> None:
+        while (await request.receive())["type"] != "http.disconnect":
+            pass
+
+    result = asyncio.wrap_future(handle.result)
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        done, _ = await asyncio.wait((result, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if result in done:
+            return result.result()
+        disconnected.result()
+        raise asyncio.CancelledError
+    finally:
+        disconnected.cancel()
+        if not result.cancel() and not result.cancelled():
+            result.exception()
 
 
 @router.get("/health")
@@ -85,34 +155,40 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
 
     request_id = str(uuid4())
     cancellation_event = Event()
-    # Temporary: dispatch JSON through the blocking fixed-batch interface.
-    # Both routes will submit to the shared worker and consume per-request events.
-    generation = _run_in_thread(
-        engine.generate,
-        payload.prompt,
-        max_new_tokens=payload.max_tokens,
-        temperature=payload.temperature,
-        cancellation_event=cancellation_event,
-    )
     try:
+        if isinstance(engine, ContinuousInferenceEngine):
+            handle = _submit_continuous(engine, payload, request_id, cancellation_event)
+            generation = _await_completion(handle, request)
+        else:
+            # Baseline only: dispatch JSON through the blocking fixed-batch interface.
+            generation = _run_in_thread(
+                engine.generate,
+                payload.prompt,
+                max_new_tokens=payload.max_tokens,
+                temperature=payload.temperature,
+                cancellation_event=cancellation_event,
+            )
         if payload.timeout_seconds is None:
             result = await generation
         else:
             result = await asyncio.wait_for(generation, timeout=payload.timeout_seconds)
     except asyncio.CancelledError:
-        cancellation_event.set()
         _record_failure(request.app, started)
         raise
     except TimeoutError as exc:
-        cancellation_event.set()
         _record_failure(request.app, started)
         raise HTTPException(status_code=504, detail="generation timed out") from exc
+    except GenerationQueueFull as exc:
+        _record_failure(request.app, started)
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except ValueError as exc:
         _record_failure(request.app, started)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         _record_failure(request.app, started)
         raise HTTPException(status_code=500, detail="inference failed") from exc
+    finally:
+        cancellation_event.set()
 
     latency = perf_counter() - started
     _get_metrics(request.app).record(
@@ -149,8 +225,18 @@ async def generate_stream(
 
     request_id = str(uuid4())
     cancellation_event = Event()
-    # Temporary: callbacks and thread-pool iteration adapt the Transformers streamer to SSE.
-    # The shared worker will publish token events and request usage directly.
+    if isinstance(engine, ContinuousInferenceEngine):
+        try:
+            handle = _submit_continuous(engine, payload, request_id, cancellation_event, stream=True)
+        except GenerationQueueFull as exc:
+            _record_failure(request.app, started)
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        except ValueError as exc:
+            _record_failure(request.app, started)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _continuous_stream(engine, handle, request, started)
+
+    # Baseline only: callbacks and thread-pool iteration adapt the Transformers streamer to SSE.
     generated_token_count = [0]
     input_token_count = [0]
 
@@ -225,3 +311,73 @@ async def generate_stream(
         yield "event: done\ndata: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
+
+
+class _ContinuousStreamingResponse(StreamingResponse):
+    def __init__(self, content, cancellation: Event) -> None:
+        super().__init__(content, media_type="text/event-stream")
+        self.cancellation = cancellation
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Listen even when the ASGI server would only signal a disconnect on the next write.
+        tasks = (
+            asyncio.create_task(self.stream_response(send)),
+            asyncio.create_task(self.listen_for_disconnect(receive)),
+        )
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except OSError:
+            pass  # The socket can also close before the receive task reports the disconnect.
+        finally:
+            self.cancellation.set()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _continuous_stream(
+    engine: ContinuousInferenceEngine,
+    handle: GenerationHandle,
+    request: FastAPIRequest,
+    started: float,
+) -> StreamingResponse:
+    async def events():
+        fragments = handle.text_fragments(engine.model_runner.tokenizer)
+        deadline = handle.request.deadline
+        try:
+            yield f"event: request\ndata: {json.dumps({'request_id': handle.request.request_id})}\n\n"
+            while True:
+                next_fragment = anext(fragments, None)
+                if deadline is None or handle.result.done():
+                    fragment = await next_fragment
+                else:
+                    fragment = await asyncio.wait_for(next_fragment, deadline - monotonic())
+                if fragment is None:
+                    break
+                yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
+            result = handle.result.result()
+            _get_metrics(request.app).record(
+                perf_counter() - started,
+                input_tokens=result.prompt_tokens,
+                output_tokens=result.generated_tokens,
+            )
+            yield "event: done\ndata: [DONE]\n\n"
+        except asyncio.CancelledError:
+            _record_failure(request.app, started)
+            raise
+        except Exception as exc:
+            _record_failure(request.app, started)
+            if isinstance(exc, (ValueError, SlowStreamConsumer)):
+                detail = str(exc)
+            elif isinstance(exc, TimeoutError):
+                detail = "generation timed out"
+            else:
+                logger.exception("Stream failed for request %s", handle.request.request_id)
+                detail = "inference failed"
+            yield f"event: error\ndata: {json.dumps({'detail': detail})}\n\n"
+        finally:
+            await fragments.aclose()
+
+    return _ContinuousStreamingResponse(events(), handle.cancellation)

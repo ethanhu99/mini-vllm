@@ -1,0 +1,335 @@
+import asyncio
+import json
+from threading import Event, Thread
+from time import monotonic
+from types import SimpleNamespace
+
+import pytest
+import torch
+from starlette.datastructures import State
+
+from api.server import app
+from engine import continuous_engine
+from engine.config import EngineConfig
+from engine.continuous_engine import (
+    ContinuousInferenceEngine,
+    GenerationQueueFull,
+    SlowStreamConsumer,
+)
+from engine.request import InferenceRequest
+
+
+class FakeRunner:
+    eos_token_ids = frozenset({0})
+
+    def __init__(self):
+        self.tokenizer = self
+        self.prefills = []
+        self.before_prefill = lambda name: None
+        self.before_decode = lambda names: None
+
+    def __call__(self, prompt):
+        return SimpleNamespace(input_ids=[ord(prompt)])
+
+    def decode(self, ids, *, skip_special_tokens):
+        return "".join(f"{chr(token)} " for token in ids if token or not skip_special_tokens)
+
+    def prefill(self, prompt_ids):
+        name = chr(prompt_ids[0])
+        self.prefills.append(name)
+        self.before_prefill(name)
+        return torch.tensor(name_to_token(name)), SimpleNamespace(name=name)
+
+    def decode_batch(self, requests):
+        names = [state.name for state, _ in requests]
+        self.before_decode(names)
+        return torch.tensor([0 if name == "B" else name_to_token(name) for name in names])
+
+    def sample_next_token(self, logits, history, temperature):
+        return int(logits.item())
+
+
+def name_to_token(name):
+    return ord(name.lower())
+
+
+def new_request(name, *, max_tokens=5, deadline=None):
+    return InferenceRequest(request_id=name, prompt=name, max_tokens=max_tokens, deadline=deadline)
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    fake = FakeRunner()
+    monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: fake)
+    engine = ContinuousInferenceEngine(
+        EngineConfig(device="cpu", max_num_seqs=2, max_pending_requests=2, stream_buffer_tokens=1)
+    )
+    yield engine, fake
+    engine.close()
+
+
+class AsgiPost:
+    def __init__(self, path, prompt, **options):
+        self.incoming = asyncio.Queue()
+        self.incoming.put_nowait(
+            {
+                "type": "http.request",
+                "body": json.dumps({"prompt": prompt, **options}).encode(),
+            }
+        )
+        self.messages = []
+        self.token = asyncio.Event()
+        self.task = asyncio.create_task(
+            app(
+                {
+                    "type": "http",
+                    "asgi": {"version": "3.0", "spec_version": "2.4"},
+                    "http_version": "1.1",
+                    "scheme": "http",
+                    "method": "POST",
+                    "path": path,
+                    "query_string": b"",
+                    "headers": [(b"content-type", b"application/json")],
+                },
+                self.incoming.get,
+                self.send,
+            )
+        )
+
+    async def send(self, message):
+        self.messages.append(message)
+        if message.get("body", b"").startswith(b"event: token\n"):
+            self.token.set()
+
+    @property
+    def body(self):
+        return b"".join(message.get("body", b"") for message in self.messages)
+
+
+def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, monkeypatch):
+    engine, fake = worker
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    start_a, release_a = Event(), Event()
+    joint_decode, release_joint = Event(), Event()
+    release_final = Event()
+
+    def before_prefill(name):
+        if name == "A":
+            start_a.set()
+            assert release_a.wait(5)
+
+    def before_decode(names):
+        if "B" in names:
+            assert names == ["A", "B"]
+            joint_decode.set()
+            assert release_joint.wait(5)
+        elif "C" in fake.prefills:
+            assert release_final.wait(5)
+
+    fake.before_prefill = before_prefill
+    fake.before_decode = before_decode
+
+    async def scenario():
+        submitted = {name: asyncio.Event() for name in "ABC"}
+        handles = {}
+        submit = engine.submit
+
+        def observe_submit(request, *args, **kwargs):
+            handle = submit(request, *args, **kwargs)
+            handles[request.prompt] = handle
+            submitted[request.prompt].set()
+            return handle
+
+        monkeypatch.setattr(engine, "submit", observe_submit)
+        calls = []
+        try:
+            a = AsgiPost("/generate", "A", max_tokens=5)
+            calls.append(a)
+            assert await asyncio.to_thread(start_a.wait, 5)
+            b = AsgiPost("/generate", "B", max_tokens=7, temperature=0.5)
+            calls.append(b)
+            await asyncio.wait_for(submitted["B"].wait(), 5)
+            release_a.set()
+            assert await asyncio.to_thread(joint_decode.wait, 5)
+            c = AsgiPost("/generate/stream", "C", max_tokens=1)
+            calls.append(c)
+            await asyncio.wait_for(submitted["C"].wait(), 5)
+            release_joint.set()
+
+            await asyncio.wait_for(c.token.wait(), 5)
+            assert handles["B"].request.finish_reason == "eos"
+            assert not handles["A"].result.done()
+            assert b'"text": "c "' in c.body
+            assert f'"request_id": "{handles["C"].request.request_id}"'.encode() in c.body
+        finally:
+            release_a.set()
+            release_joint.set()
+            release_final.set()
+            await asyncio.wait_for(asyncio.gather(*(call.task for call in calls)), 5)
+
+        a_result, b_result = json.loads(a.body), json.loads(b.body)
+        assert a_result["request_id"] == handles["A"].request.request_id
+        assert a_result["text"] == "a a a a a "
+        assert b_result["request_id"] == handles["B"].request.request_id
+        assert b_result["text"] == "b "
+        assert b_result["output_tokens"] == 2
+        assert b"event: done" in c.body
+        assert all(handle.request.decode_state is None for handle in handles.values())
+
+    asyncio.run(scenario())
+
+
+def test_queue_limit_cancellation_and_timeout_release_requests(worker):
+    engine, fake = worker
+    entered, release = Event(), Event()
+
+    def before_decode(names):
+        entered.set()
+        assert release.wait(5)
+
+    fake.before_decode = before_decode
+    active_cancel, queued_cancel = Event(), Event()
+    active = engine.submit(new_request("A"), active_cancel)
+    try:
+        assert entered.wait(5)
+        queued = engine.submit(new_request("C"), queued_cancel)
+        expired = engine.submit(new_request("D", deadline=monotonic() - 1), Event())
+        with pytest.raises(GenerationQueueFull):
+            engine.submit(new_request("E"), Event())
+        active_cancel.set()
+        queued_cancel.set()
+    finally:
+        release.set()
+
+    for handle in (active, queued):
+        with pytest.raises(RuntimeError, match="cancelled"):
+            handle.result.result(timeout=5)
+        assert handle.request.finish_reason == "cancelled"
+        assert handle.request.decode_state is None
+    with pytest.raises(TimeoutError):
+        expired.result.result(timeout=5)
+    assert fake.prefills == ["A"]
+    assert (
+        engine.submit(new_request("E", max_tokens=1), Event()).result.result(timeout=5).text == "e "
+    )
+
+
+def test_worker_releases_cache_and_recovers_after_decode_failure(worker):
+    engine, fake = worker
+
+    def fail_decode(names):
+        raise RuntimeError("simulated forward error")
+
+    fake.before_decode = fail_decode
+    failed = engine.submit(new_request("A"), Event())
+    with pytest.raises(RuntimeError, match="decode failed"):
+        failed.result.result(timeout=5)
+    assert failed.request.decode_state is None
+    assert failed.request.finish_reason == "error"
+    fake.before_decode = lambda names: None
+    recovered = engine.submit(new_request("E", max_tokens=2), Event())
+    assert recovered.result.result(timeout=5).text == "e e "
+
+
+def test_slow_stream_fails_without_stalling_other_requests(worker):
+    engine, _ = worker
+
+    async def scenario():
+        stalled = engine.submit(new_request("A"), Event(), stream=True)
+        peer = engine.submit(new_request("E", max_tokens=2), Event())
+        with pytest.raises(SlowStreamConsumer):
+            await asyncio.wait_for(asyncio.wrap_future(stalled.result), 5)
+        result = await asyncio.wait_for(asyncio.wrap_future(peer.result), 5)
+        assert result.text == "e e "
+        assert stalled.request.decode_state is None
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_settles_pending_and_active_requests(worker):
+    engine, fake = worker
+    entered, release = Event(), Event()
+
+    def before_decode(names):
+        entered.set()
+        assert release.wait(5)
+
+    fake.before_decode = before_decode
+    active = engine.submit(new_request("A"), Event())
+    closer = Thread(target=engine.close)
+    try:
+        assert entered.wait(5)
+        pending = engine.submit(new_request("E"), Event())
+        closer.start()
+        assert engine._closing.wait(5)
+    finally:
+        release.set()
+        if closer.ident is not None:
+            closer.join(5)
+    assert not closer.is_alive()
+    for handle in (active, pending):
+        with pytest.raises(RuntimeError, match="worker closed"):
+            handle.result.result(timeout=5)
+        assert handle.request.finish_reason == "shutdown"
+        assert handle.request.decode_state is None
+
+
+@pytest.mark.parametrize("path", ["/generate", "/generate/stream"])
+def test_http_disconnect_releases_active_request(worker, monkeypatch, path):
+    engine, fake = worker
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    entered, release = Event(), Event()
+
+    def before_decode(names):
+        entered.set()
+        assert release.wait(5)
+
+    fake.before_decode = before_decode
+    submit = engine.submit
+    handles = []
+
+    def capture(*args, **kwargs):
+        handle = submit(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(engine, "submit", capture)
+
+    async def scenario():
+        post = AsgiPost(path, "A")
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            post.incoming.put_nowait({"type": "http.disconnect"})
+            if path == "/generate":
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(post.task, 5)
+            else:
+                await asyncio.wait_for(post.task, 5)
+            assert handles[0].cancellation.is_set()
+        finally:
+            release.set()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            await asyncio.wait_for(asyncio.wrap_future(handles[0].result), 5)
+        assert handles[0].request.decode_state is None
+
+    asyncio.run(scenario())
+
+
+def test_decode_failure_is_reported_after_sse_headers(worker, monkeypatch):
+    engine, fake = worker
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+
+    def fail_decode(names):
+        raise RuntimeError("simulated forward error")
+
+    fake.before_decode = fail_decode
+
+    async def scenario():
+        post = AsgiPost("/generate/stream", "A")
+        await asyncio.wait_for(post.task, 5)
+        assert post.messages[0]["status"] == 200
+        assert b"event: request" in post.body
+        assert b'event: error\ndata: {"detail": "inference failed"}' in post.body
+        assert b"event: done" not in post.body
+
+    asyncio.run(scenario())

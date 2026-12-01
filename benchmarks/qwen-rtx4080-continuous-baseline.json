@@ -1,0 +1,298 @@
+{
+  "captured_at_utc": "2026-12-01T03:09:34+00:00",
+  "reference_capture": "qwen-rtx4080-baseline.json",
+  "reference_sha256": "fb2a00327804ca2c2ebb77a1b614c736a78d139005f46805d86880c6ee0bca1e",
+  "gpu": "NVIDIA GeForce RTX 4080",
+  "torch": "2.15.0+cu132",
+  "transformers": "5.24.1",
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "dtype": "float16",
+  "max_num_seqs": 8,
+  "microbatch_wait_seconds": 0.01,
+  "warmup_rounds_per_mode": 2,
+  "timed_rounds_per_mode": 7,
+  "simultaneous_prompt_token_counts": {
+    "short": 6,
+    "medium": 26,
+    "long": 93,
+    "punctuation": 21
+  },
+  "simultaneous_max_new_tokens": 32,
+  "staggered_long_max_new_tokens": 64,
+  "staggered_long_output_tokens": 64,
+  "staggered_late_max_new_tokens": 32,
+  "staggered_target_delay_seconds": 0.15,
+  "summary": {
+    "microbatch": {
+      "median_workload_ms": 538.213,
+      "median_request_latency_ms": 534.996,
+      "median_output_tokens_per_second": 237.824,
+      "median_late_arrival_ms": 150.228,
+      "median_late_first_text_ms": 779.815,
+      "median_long_request_ms": 914.76,
+      "late_text_before_long_response_count": 0
+    },
+    "continuous": {
+      "median_workload_ms": 794.793,
+      "median_request_latency_ms": 773.684,
+      "median_output_tokens_per_second": 161.048,
+      "median_late_arrival_ms": 150.33,
+      "median_late_first_text_ms": 21.634,
+      "median_long_request_ms": 1065.63,
+      "late_text_before_long_response_count": 7
+    }
+  },
+  "runs": {
+    "microbatch": {
+      "simultaneous": [
+        {
+          "workload_ms": 576.657,
+          "request_latency_ms": {
+            "short": 573.232,
+            "medium": 572.936,
+            "long": 573.641,
+            "punctuation": 572.97
+          },
+          "output_tokens_per_second": 221.969,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 487.131,
+          "request_latency_ms": {
+            "short": 483.898,
+            "medium": 483.406,
+            "long": 483.663,
+            "punctuation": 484.182
+          },
+          "output_tokens_per_second": 262.763,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 538.213,
+          "request_latency_ms": {
+            "short": 535.142,
+            "medium": 535.328,
+            "long": 534.85,
+            "punctuation": 534.812
+          },
+          "output_tokens_per_second": 237.824,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 511.24,
+          "request_latency_ms": {
+            "short": 508.584,
+            "medium": 508.544,
+            "long": 508.14,
+            "punctuation": 508.494
+          },
+          "output_tokens_per_second": 250.372,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 564.677,
+          "request_latency_ms": {
+            "short": 560.832,
+            "medium": 560.33,
+            "long": 562.901,
+            "punctuation": 560.594
+          },
+          "output_tokens_per_second": 226.678,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 509.024,
+          "request_latency_ms": {
+            "short": 505.997,
+            "medium": 505.872,
+            "long": 506.053,
+            "punctuation": 506.295
+          },
+          "output_tokens_per_second": 251.462,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 636.87,
+          "request_latency_ms": {
+            "short": 630.885,
+            "medium": 632.02,
+            "long": 633.4,
+            "punctuation": 630.96
+          },
+          "output_tokens_per_second": 200.983,
+          "max_observed_batch_size": 4
+        }
+      ],
+      "staggered": [
+        {
+          "late_arrival_ms": 150.228,
+          "late_first_text_ms": 781.461,
+          "long_request_ms": 915.183,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.19,
+          "late_first_text_ms": 685.962,
+          "long_request_ms": 821.086,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.232,
+          "late_first_text_ms": 700.794,
+          "long_request_ms": 835.943,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.197,
+          "late_first_text_ms": 741.617,
+          "long_request_ms": 874.551,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.268,
+          "late_first_text_ms": 779.815,
+          "long_request_ms": 914.76,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.226,
+          "late_first_text_ms": 827.106,
+          "long_request_ms": 953.455,
+          "late_text_before_long_response": false
+        },
+        {
+          "late_arrival_ms": 150.284,
+          "late_first_text_ms": 784.371,
+          "long_request_ms": 919.855,
+          "late_text_before_long_response": false
+        }
+      ]
+    },
+    "continuous": {
+      "simultaneous": [
+        {
+          "workload_ms": 785.548,
+          "request_latency_ms": {
+            "short": 767.581,
+            "medium": 782.332,
+            "long": 730.766,
+            "punctuation": 750.496
+          },
+          "output_tokens_per_second": 162.944,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 789.341,
+          "request_latency_ms": {
+            "short": 786.103,
+            "medium": 754.522,
+            "long": 772.853,
+            "punctuation": 728.015
+          },
+          "output_tokens_per_second": 162.16,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 806.808,
+          "request_latency_ms": {
+            "short": 791.952,
+            "medium": 803.478,
+            "long": 774.515,
+            "punctuation": 754.864
+          },
+          "output_tokens_per_second": 158.65,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 794.793,
+          "request_latency_ms": {
+            "short": 791.44,
+            "medium": 751.799,
+            "long": 776.625,
+            "punctuation": 720.025
+          },
+          "output_tokens_per_second": 161.048,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 824.911,
+          "request_latency_ms": {
+            "short": 821.837,
+            "medium": 804.072,
+            "long": 782.926,
+            "punctuation": 760.81
+          },
+          "output_tokens_per_second": 155.168,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 844.03,
+          "request_latency_ms": {
+            "short": 827.172,
+            "medium": 840.957,
+            "long": 808.854,
+            "punctuation": 789.497
+          },
+          "output_tokens_per_second": 151.653,
+          "max_observed_batch_size": 4
+        },
+        {
+          "workload_ms": 746.175,
+          "request_latency_ms": {
+            "short": 743.345,
+            "medium": 730.425,
+            "long": 711.122,
+            "punctuation": 691.732
+          },
+          "output_tokens_per_second": 171.541,
+          "max_observed_batch_size": 4
+        }
+      ],
+      "staggered": [
+        {
+          "late_arrival_ms": 150.307,
+          "late_first_text_ms": 20.972,
+          "long_request_ms": 1053.814,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.356,
+          "late_first_text_ms": 24.949,
+          "long_request_ms": 1081.071,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.31,
+          "late_first_text_ms": 21.634,
+          "long_request_ms": 1065.63,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.33,
+          "late_first_text_ms": 30.218,
+          "long_request_ms": 1141.759,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.503,
+          "late_first_text_ms": 16.59,
+          "long_request_ms": 1146.671,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.385,
+          "late_first_text_ms": 18.728,
+          "long_request_ms": 1032.579,
+          "late_text_before_long_response": true
+        },
+        {
+          "late_arrival_ms": 150.231,
+          "late_first_text_ms": 31.823,
+          "long_request_ms": 1010.25,
+          "late_text_before_long_response": true
+        }
+      ]
+    }
+  }
+}

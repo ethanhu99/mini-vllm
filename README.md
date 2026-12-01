@@ -44,6 +44,16 @@ curl http://localhost:8000/generate \
 
 For streaming, add `-N` and use `/generate/stream` with the same JSON body.
 
+### Continuous batching in development
+
+Enable the shared worker for JSON and streaming requests with:
+
+```bash
+MINI_VLLM_BACKEND=continuous uvicorn api.server:app --host 127.0.0.1 --port 8000
+```
+
+The default is `microbatch`, which preserves the HTTP benchmark reference. The continuous backend uses Transformers KV caches and admits up to one new prompt per worker iteration. It allows 64 waiting requests by default and returns HTTP 429 when the queue is full. Each stream can hold 32 unread tokens before the worker ends it with an SSE error. `timeout_seconds` covers queueing and generation once the model is loaded. [Architecture and request lifecycle](docs/architecture.md)
+
 ## Next milestones
 
 1. Add a request/sequence representation and a simple FIFO scheduler.

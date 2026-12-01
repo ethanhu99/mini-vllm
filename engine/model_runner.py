@@ -18,10 +18,13 @@ from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
     TextIteratorStreamer,
+    TopKLogitsWarper,
+    TopPLogitsWarper,
 )
 from transformers.cache_utils import Cache, DynamicCache
 
 from engine.config import EngineConfig
+from engine.sampling import Sampler
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,6 +99,7 @@ class ModelRunner:
         # Temporary: support both Transformers cache argument names in the dense cache adapter.
         self._cache_argument = "cache" if "cache" in forward_parameters else "past_key_values"
         self._prefill_options = {"logits_to_keep": 1} if "logits_to_keep" in forward_parameters else {}
+        self._sampler = Sampler()
         self.model.eval()
         self._synchronize()
         self.model_load_time_seconds = perf_counter() - load_start
@@ -250,7 +254,34 @@ class ModelRunner:
             cache.update(keys, values, index)
         return cache
 
-    # Parity reference: the shared worker will own per-request sampling and stopping.
+    @property
+    def eos_token_ids(self) -> frozenset[int]:
+        ids = self.model.generation_config.eos_token_id
+        return frozenset([ids] if isinstance(ids, int) else ids or ())
+
+    @torch.inference_mode()
+    def sample_next_token(
+        self, logits: torch.Tensor, history_ids: list[int], temperature: float
+    ) -> int:
+        """Apply the model's current generation defaults to one request's logits."""
+        config = self.model.generation_config
+        scores = logits.float().unsqueeze(0)
+        penalty = config.repetition_penalty
+        if penalty not in (None, 1.0):
+            history = torch.tensor([history_ids], dtype=torch.long, device=self.device)
+            scores = RepetitionPenaltyLogitsProcessor(penalty)(history, scores)
+
+        # Apply the model's sampling filters in the same order as generate().
+        if temperature > 0:
+            scores = scores / temperature
+            if config.top_k:
+                scores = TopKLogitsWarper(config.top_k)(None, scores)
+            if config.top_p is not None and config.top_p < 1.0:
+                scores = TopPLogitsWarper(config.top_p)(None, scores)
+            temperature = 1.0
+        return int(self._sampler.sample(scores, temperature).item())
+
+    # Parity reference: run the step primitives outside the serving worker.
     @torch.inference_mode()
     def generate_greedy_token_ids(
         self, prompt_token_ids: Sequence[int], *, max_new_tokens: int
@@ -262,26 +293,13 @@ class ModelRunner:
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
 
         logits, state = self.prefill(prompt_token_ids)
-        config = self.model.generation_config
-        eos_ids = config.eos_token_id
-        if isinstance(eos_ids, int):
-            eos_ids = [eos_ids]
-        penalty = config.repetition_penalty
-        penalize_repetition = (
-            RepetitionPenaltyLogitsProcessor(penalty) if penalty not in (None, 1.0) else None
-        )
-
+        eos_ids = self.eos_token_ids
+        prompt_ids = list(prompt_token_ids)
         output_ids: list[int] = []
         for step in range(max_new_tokens):
-            scores = logits.float()
-            if penalize_repetition is not None:
-                history = torch.tensor(
-                    [list(prompt_token_ids) + output_ids], dtype=torch.long, device=self.device
-                )
-                scores = penalize_repetition(history, scores.unsqueeze(0))[0]
-            token_id = int(scores.argmax().item())
+            token_id = self.sample_next_token(logits, prompt_ids + output_ids, temperature=0.0)
             output_ids.append(token_id)
-            if token_id in (eos_ids or ()) or step + 1 == max_new_tokens:
+            if token_id in eos_ids or step + 1 == max_new_tokens:
                 break
             logits = self.decode_step(state, token_id)
         return output_ids

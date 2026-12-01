@@ -1,0 +1,493 @@
+{
+  "gpu": "NVIDIA GeForce RTX 4080",
+  "driver": "621.40",
+  "torch": "2.15.0+cu132",
+  "transformers": "5.24.1",
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "dtype": "float16",
+  "fixture": "qwen-rtx4080-baseline.json",
+  "fixture_sha256": "fb2a00327804ca2c2ebb77a1b614c736a78d139005f46805d86880c6ee0bca1e",
+  "measurement": "Per-process PyTorch CUDA allocator. Warmup excluded and allocator reservation retained.",
+  "captures": {
+    "direct_transformers": {
+      "captured_at_utc": "2026-12-01T03:17:22+00:00",
+      "cases": {
+        "sequential": {
+          "summary": {
+            "max_allocated_bytes": 3104400896,
+            "max_reserved_bytes": 3313500160,
+            "max_additional_allocated_bytes": 16053760
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3313500160,
+              "peak_allocated_bytes": 3104400896,
+              "peak_reserved_bytes": 3313500160
+            }
+          ]
+        }
+      }
+    },
+    "original_http_baseline": {
+      "captured_at_utc": "2026-12-01T03:17:56+00:00",
+      "cases": {
+        "sequential": {
+          "summary": {
+            "max_allocated_bytes": 3104400384,
+            "max_reserved_bytes": 3334471680,
+            "max_additional_allocated_bytes": 16053248
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3334471680
+            }
+          ]
+        },
+        "microbatch": {
+          "summary": {
+            "max_allocated_bytes": 3128445440,
+            "max_reserved_bytes": 3334471680,
+            "max_additional_allocated_bytes": 40098304
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3334471680,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3334471680
+            }
+          ]
+        }
+      }
+    },
+    "continuous_vs_fixed_http": {
+      "captured_at_utc": "2026-12-01T03:18:40+00:00",
+      "cases": {
+        "microbatch_simultaneous": {
+          "summary": {
+            "max_allocated_bytes": 3128445440,
+            "max_reserved_bytes": 3365928960,
+            "max_additional_allocated_bytes": 40098304
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3363831808,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3363831808
+            },
+            {
+              "start_allocated_bytes": 3089769472,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3128445440,
+              "peak_reserved_bytes": 3365928960
+            }
+          ]
+        },
+        "microbatch_staggered": {
+          "summary": {
+            "max_allocated_bytes": 3104400384,
+            "max_reserved_bytes": 3365928960,
+            "max_additional_allocated_bytes": 16053248
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3363831808,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3363831808
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3104400384,
+              "peak_reserved_bytes": 3365928960
+            }
+          ]
+        },
+        "continuous_simultaneous": {
+          "summary": {
+            "max_allocated_bytes": 3136574464,
+            "max_reserved_bytes": 3365928960,
+            "max_additional_allocated_bytes": 48227328
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3363831808,
+              "peak_allocated_bytes": 3135083520,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3136316416,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3136316416,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3135284224,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3135112192,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3136574464,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3136574464,
+              "peak_reserved_bytes": 3365928960
+            }
+          ]
+        },
+        "continuous_staggered": {
+          "summary": {
+            "max_allocated_bytes": 3118459392,
+            "max_reserved_bytes": 3365928960,
+            "max_additional_allocated_bytes": 30112256
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118057984,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118258688,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3089794048,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118057984,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3117857280,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088997376,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118459392,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088680448,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118057984,
+              "peak_reserved_bytes": 3365928960
+            },
+            {
+              "start_allocated_bytes": 3088347136,
+              "start_reserved_bytes": 3365928960,
+              "peak_allocated_bytes": 3118459392,
+              "peak_reserved_bytes": 3365928960
+            }
+          ]
+        }
+      }
+    },
+    "decode_only": {
+      "captured_at_utc": "2026-12-01T03:19:11+00:00",
+      "cases": {
+        "independent": {
+          "summary": {
+            "max_allocated_bytes": 3104916992,
+            "max_reserved_bytes": 3342860288,
+            "max_additional_allocated_bytes": 12383744
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3104916992,
+              "peak_reserved_bytes": 3342860288
+            }
+          ]
+        },
+        "mixed_length_batch": {
+          "summary": {
+            "max_allocated_bytes": 3137434624,
+            "max_reserved_bytes": 3342860288,
+            "max_additional_allocated_bytes": 44901376
+          },
+          "rounds": [
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            },
+            {
+              "start_allocated_bytes": 3092533248,
+              "start_reserved_bytes": 3342860288,
+              "peak_allocated_bytes": 3137434624,
+              "peak_reserved_bytes": 3342860288
+            }
+          ]
+        }
+      }
+    }
+  }
+}

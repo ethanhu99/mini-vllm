@@ -72,7 +72,7 @@ sequenceDiagram
     end
 ```
 
-Requests in a baseline JSON microbatch share `max_tokens` and `temperature`. A request that arrives during a model call waits for the next model execution slot. The runner now has verified `prefill()`, `decode_step()`, and mixed-length `decode_batch()` methods using Transformers KV caches. The live routes still follow the baseline flow above. [Runner](../engine/model_runner.py) · [Engine](../engine/inference_engine.py)
+Requests in a baseline JSON microbatch share `max_tokens` and `temperature`. A request that arrives during a model call waits for the next model execution slot. The default backend follows the baseline flow above. `MINI_VLLM_BACKEND=continuous` enables the shared worker and the verified `prefill()`, `decode_step()`, and mixed-length `decode_batch()` methods. This backend uses per-request Transformers KV caches. [Runner](../engine/model_runner.py) · [Shared worker](../engine/continuous_engine.py)
 
 ## Planned request lifecycle
 

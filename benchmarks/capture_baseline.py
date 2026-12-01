@@ -22,6 +22,7 @@ import uvicorn
 from huggingface_hub import snapshot_download
 
 from api.server import app
+from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
 from engine.config import EngineConfig
 from engine.inference_engine import InferenceEngine
 from engine.model_runner import ModelRunner
@@ -163,8 +164,10 @@ def measure_api(engine: InferenceEngine, fixtures: dict, rounds: int) -> dict:
         with patch.object(runner, "generate_batch", new=observe_batch):
             for index in range(WARMUP_ROUNDS + rounds):
                 for mode in modes if index % 2 == 0 else reversed(modes):
-                    sample = run_round(mode)
+                    with measure_gpu_memory(runner.device) as memory:
+                        sample = run_round(mode)
                     if index >= WARMUP_ROUNDS:
+                        sample["gpu_memory"] = memory
                         runs[mode].append(sample)
         return runs
 
@@ -182,6 +185,7 @@ def summarize(runs: dict) -> dict:
             "median_output_tokens_per_second": round(
                 median(run["output_tokens_per_second"] for run in samples), 3
             ),
+            "gpu_memory": summarize_gpu_memory(run.get("gpu_memory", {}) for run in samples),
         }
         for mode, samples in runs.items()
     }

@@ -12,3 +12,5 @@ class EngineConfig:
     max_num_seqs: int = 8
     # Baseline only: collection window for the fixed JSON microbatcher.
     batch_wait_seconds: float = 0.01
+    max_pending_requests: int = 64
+    stream_buffer_tokens: int = 32

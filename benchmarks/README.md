@@ -2,6 +2,26 @@
 
 Store benchmark scripts here. Report model, hardware, dtype, prompt/output lengths, concurrency, warmup policy, and measurements with every result. Keep generated result files out of version control unless they are summarized in documentation.
 
+## GPU memory measurements
+
+Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.
+
+The model is already loaded when memory sampling starts. The full-generation and HTTP rounds include prefill and decode. The decode-only rounds start after prefill and already hold their prompt caches. Reserved memory reflects the warmed allocator and can carry over from earlier rounds. These are process-local PyTorch measurements. CUDA context memory, allocations outside the PyTorch allocator, and other processes fall outside their scope.
+
+The RTX 4080 rerun recorded the following maxima across seven timed rounds per case. [Raw memory samples](qwen-rtx4080-memory.json)
+
+| Capture | Workload | Peak allocated (GiB) | Peak reserved (GiB) | Largest increase above starting allocation (MiB) |
+| --- | --- | ---: | ---: | ---: |
+| Direct Transformers | Sequential | 2.891 | 3.086 | 15.31 |
+| Original HTTP baseline | Sequential | 2.891 | 3.105 | 15.31 |
+| Original HTTP baseline | Fixed microbatch | 2.914 | 3.105 | 38.24 |
+| Paired HTTP comparison | Fixed, simultaneous | 2.914 | 3.135 | 38.24 |
+| Paired HTTP comparison | Continuous, simultaneous | 2.921 | 3.135 | 45.99 |
+| Paired HTTP comparison | Fixed, staggered | 2.891 | 3.135 | 15.31 |
+| Paired HTTP comparison | Continuous, staggered | 2.904 | 3.135 | 28.72 |
+| Decode only | Independent steps | 2.892 | 3.113 | 11.81 |
+| Decode only | Batched steps | 2.922 | 3.113 | 42.82 |
+
 ## Direct Transformers baseline
 
 Ran Qwen2.5-1.5B-Instruct in FP16 on the RTX 4080 by calling Transformers `model.generate()` directly. The workload reuses the four HTTP baseline prompts, pinned model and tokenizer revision, greedy settings, and 32-token cap. It runs the prompts sequentially, with two warmup rounds and seven measured rounds. Timing includes tokenization, transfer to the GPU, generation, and text decoding. Model load is recorded separately.
@@ -33,6 +53,27 @@ The [reference capture](qwen-rtx4080-baseline.json) contains the raw prompts, in
 HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_baseline benchmarks/results/qwen-rerun.json
 ```
 
+## Continuous batching over HTTP
+
+The fixed and continuous backends share one warmed FP16 Qwen instance on the RTX 4080 and alternate run order. Each backend gets two warmup rounds and seven timed rounds. The simultaneous workload sends the four baseline prompts together with a 32-token limit. The staggered workload sends a JSON request with a 64-token limit, then starts a 32-token SSE request about 150 ms later. Latency to first text starts when the SSE client begins its request and ends at the first nonempty text fragment received over loopback HTTP.
+
+| Workload and metric | Fixed microbatch | Continuous batching |
+| --- | ---: | ---: |
+| Simultaneous, median time for all four requests | 538.2 ms | 794.8 ms |
+| Simultaneous, median per-request API latency | 535.0 ms | 773.7 ms |
+| Simultaneous, median output throughput | 237.8 tokens/s | 161.0 tokens/s |
+| Staggered, median time to first SSE text | 779.8 ms | 21.6 ms |
+| Staggered, median long JSON request latency | 914.8 ms | 1,065.6 ms |
+| Staggered, SSE text arrived before long JSON completed | 0 of 7 | 7 of 7 |
+
+Both backends reached a batch size of four in every simultaneous round. All JSON and SSE completions matched the corresponding greedy reference text in both workloads. The continuous backend used the dense Transformers cache adapter for this run.
+
+The [raw capture](qwen-rtx4080-continuous-baseline.json) contains per-round timings, batch sizes, and arrival offsets. To rerun with the pinned Qwen revision cached locally, run this from the repository root.
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_continuous_baseline benchmarks/results/qwen-continuous-rerun.json
+```
+
 ## Mixed-length decode baseline
 
 Captured on the RTX 4080 before integrating the shared API worker. The runner replays the saved greedy token IDs from the four HTTP fixtures, starting with prompt lengths of 6, 21, 26, and 93 tokens. Each round advances all four requests by 31 positions, with two warmup rounds and seven measured rounds per mode. The timed region includes cache updates and Python dispatch. Prefill, token selection, HTTP, and queueing are outside the timed region.
@@ -51,3 +92,31 @@ HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_decode_baseline benchmar
 ## Mixed-length decode profile
 
 `ModelRunner.decode_batch()` labels cache work with `decode_batch.pack_kv` and `decode_batch.unpack_kv`. On the same RTX 4080 and Qwen revision, an eight-step PyTorch CPU and CUDA profiler trace used four requests starting at the baseline prompt lengths of 6, 21, 26, and 93 tokens. The profiler attributed about **0.64 ms of CUDA kernel time to packing** and **0.83 ms to unpacking** per batch step, averaged over the trace. These ranges measure the temporary dense-cache conversion within the runner. The HTTP baseline above measures end-to-end request latency.
+
+## Context scaling, sustained arrivals, and prefill
+
+This capture uses the opt-in continuous worker and its dense Transformers KV caches on the RTX 4080. All three workloads share the pinned FP16 Qwen model and exact 32-, 256-, 1,024-, and 1,792-token prompts. The [raw capture](qwen-rtx4080-scaling-baseline.json) stores the prompt text, workload settings, and samples for comparison with the future GPU block pool.
+
+- **Context and concurrency sweep.** Concurrency 1, 2, 4, and 8 over loopback SSE with a 16-token cap. Each of the 16 cases uses one warmup and three timed rounds. The capture records throughput, latency, and PyTorch peak allocated and reserved GPU memory.
+- **Sustained arrivals.** Open-loop schedules of 4 and 12 requests/s with 48 timed requests per rate after eight warmup requests. The plan cycles through the four prompt lengths and alternates 12- and 32-token caps. Actual arrival offsets and failures are recorded. Time to first token is measured from engine submission to first sampling. Queue/admission time runs from submission to prefill and includes tokenization. Inter-token latency comes from consecutive token publications within a request. Client first text and end-to-end latency come from SSE receipt. The p95 values describe these 48-request traces.
+- **Prefill only.** Two warmups and seven timed samples per length. The capture includes CPU wall time and CUDA event elapsed time for `ModelRunner.prefill()` with pretokenized inputs. It includes creating the prompt KV cache and first-token logits.
+
+| Prompt tokens | Median prefill wall time | Peak allocated at 8 concurrent requests | Median output throughput at 8 concurrent requests | Median time to first SSE text at 8 concurrent requests |
+| ---: | ---: | ---: | ---: | ---: |
+| 32 | 16.6 ms | 2.918 GiB | 186.4 tokens/s | 112 ms |
+| 256 | 18.8 ms | 3.186 GiB | 182.5 tokens/s | 120 ms |
+| 1,024 | 52.3 ms | 3.792 GiB | 123.0 tokens/s | 265 ms |
+| 1,792 | 80.0 ms | 4.469 GiB | 102.8 tokens/s | 395 ms |
+
+At 1,792 prompt tokens, increasing concurrency from 1 to 8 raised output throughput from 56.3 to 102.8 tokens/s and peak allocated memory from 3.035 to 4.469 GiB. The raw capture includes results at concurrency 2 and 4 for every prompt length.
+
+| Offered requests/s | Output tokens/s | Median queue/admission | p95 first token | p95 inter-token latency | p95 end-to-end |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 84.3 | 9.9 ms | 96 ms | 51 ms | 930 ms |
+| 12 | 146.2 | 1,131 ms | 2,439 ms | 110 ms | 3,471 ms |
+
+All 276 timed HTTP requests completed. The 12 requests/s trace had a maximum client launch delay of 70 ms relative to its scheduled offset. Raw per-request offsets are included so a future replay can verify the applied load.
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_scaling_baseline benchmarks/results/qwen-scaling-rerun.json
+```
