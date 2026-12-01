@@ -1,0 +1,115 @@
+{
+  "metadata": {
+    "captured_at_utc": "2026-12-01T00:15:30+00:00",
+    "reference_capture": "qwen-rtx4080-baseline.json",
+    "reference_sha256": "fb2a00327804ca2c2ebb77a1b614c736a78d139005f46805d86880c6ee0bca1e",
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "model_and_tokenizer_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+    "dtype": "float16",
+    "gpu": "NVIDIA GeForce RTX 4080",
+    "nvidia_driver": "621.40",
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "python": "3.11.18",
+    "torch": "2.15.0+cu132",
+    "torch_cuda": "13.2",
+    "transformers": "5.24.1",
+    "tokenizers": "0.23.3",
+    "attention_backend": "sdpa",
+    "model_load_ms": 5491.819,
+    "max_new_tokens": 32,
+    "temperature": 0.0,
+    "concurrency": 1,
+    "warmup_rounds": 2,
+    "timed_rounds": 7,
+    "prompt_token_counts": {
+      "short": 6,
+      "medium": 26,
+      "long": 93,
+      "punctuation": 21
+    },
+    "measurement": "Direct model.generate() with tokenization, device transfer, and decoding"
+  },
+  "summary": {
+    "median_workload_ms": 1811.118,
+    "median_request_latency_ms": 446.779,
+    "median_output_tokens_per_second": 70.675
+  },
+  "matching_greedy_token_ids": {
+    "short": true,
+    "medium": true,
+    "long": true,
+    "punctuation": true
+  },
+  "runs": [
+    {
+      "workload_ms": 1825.014,
+      "request_latency_ms": {
+        "short": 421.767,
+        "medium": 420.606,
+        "long": 487.952,
+        "punctuation": 494.678
+      },
+      "output_tokens_per_second": 70.136
+    },
+    {
+      "workload_ms": 1869.978,
+      "request_latency_ms": {
+        "short": 480.367,
+        "medium": 478.497,
+        "long": 466.063,
+        "punctuation": 445.045
+      },
+      "output_tokens_per_second": 68.45
+    },
+    {
+      "workload_ms": 1632.691,
+      "request_latency_ms": {
+        "short": 395.163,
+        "medium": 400.639,
+        "long": 458.117,
+        "punctuation": 378.764
+      },
+      "output_tokens_per_second": 78.398
+    },
+    {
+      "workload_ms": 1731.145,
+      "request_latency_ms": {
+        "short": 420.573,
+        "medium": 432.551,
+        "long": 426.067,
+        "punctuation": 451.948
+      },
+      "output_tokens_per_second": 73.939
+    },
+    {
+      "workload_ms": 1861.595,
+      "request_latency_ms": {
+        "short": 429.509,
+        "medium": 484.629,
+        "long": 498.382,
+        "punctuation": 449.067
+      },
+      "output_tokens_per_second": 68.758
+    },
+    {
+      "workload_ms": 1770.597,
+      "request_latency_ms": {
+        "short": 432.665,
+        "medium": 434.062,
+        "long": 455.439,
+        "punctuation": 448.424
+      },
+      "output_tokens_per_second": 72.292
+    },
+    {
+      "workload_ms": 1811.118,
+      "request_latency_ms": {
+        "short": 411.565,
+        "medium": 487.679,
+        "long": 466.729,
+        "punctuation": 445.134
+      },
+      "output_tokens_per_second": 70.675
+    }
+  ]
+}

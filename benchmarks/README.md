@@ -2,6 +2,20 @@
 
 Store benchmark scripts here. Report model, hardware, dtype, prompt/output lengths, concurrency, warmup policy, and measurements with every result. Keep generated result files out of version control unless they are summarized in documentation.
 
+## Direct Transformers baseline
+
+Ran Qwen2.5-1.5B-Instruct in FP16 on the RTX 4080 by calling Transformers `model.generate()` directly. The workload reuses the four HTTP baseline prompts, pinned model and tokenizer revision, greedy settings, and 32-token cap. It runs the prompts sequentially, with two warmup rounds and seven measured rounds. Timing includes tokenization, transfer to the GPU, generation, and text decoding. Model load is recorded separately.
+
+| Median time for all four prompts | Median per-request latency | Median output throughput |
+| ---: | ---: | ---: |
+| 1,811.1 ms | 446.8 ms | 70.7 tokens/s |
+
+Every timed round matched the saved input IDs, all 128 greedy output token IDs, and the decoded text. The [direct capture](qwen-rtx4080-transformers-baseline.json) includes all timing samples and runtime details. The direct and HTTP timings come from separate runs. To rerun with the pinned model already cached, run this from the repository root.
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_transformers_baseline benchmarks/results/qwen-transformers-rerun.json
+```
+
 ## Qwen RTX 4080 baseline
 
 Captured on November 30, 2026, at `ca70124` using Qwen2.5-1.5B-Instruct in float16 on an RTX 4080 under WSL2. The workload sends the same four raw-text prompts (6, 21, 26, and 93 input tokens) over loopback HTTP to `POST /generate`, with a 32-token limit and greedy decoding. Each mode used two warmup rounds and seven measured rounds, alternating which mode went first. The sequential client waited for each response before sending the next request. In concurrent mode the client submitted all four requests together, and each round formed one padded microbatch using the default 10 ms batching window.
