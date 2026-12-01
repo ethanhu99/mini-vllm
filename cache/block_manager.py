@@ -1,31 +1,77 @@
 """Allocates fixed-size cache blocks to requests."""
 
-from math import ceil
+from dataclasses import dataclass
 
 from cache.block_table import BlockTable
 
+DEFAULT_BLOCK_SIZE = 16
+
+
+@dataclass(slots=True)
+class Reservation:
+    token_budget: int
+    num_tokens: int = 0
+
 
 class BlockManager:
-    """Manage a simple pool of reusable logical KV-cache blocks."""
+    """Reserve physical blocks and track committed tokens on the cache owner thread."""
 
-    def __init__(self, num_blocks: int = 1024, block_size: int = 16) -> None:
+    def __init__(self, num_blocks: int = 1024, block_size: int = DEFAULT_BLOCK_SIZE) -> None:
         if num_blocks < 1 or block_size < 1:
             raise ValueError("num_blocks and block_size must be positive")
+        self.num_blocks = num_blocks
         self.block_size = block_size
         self._free = list(range(num_blocks - 1, -1, -1))
+        self._reservations: dict[str, Reservation] = {}
         self.table = BlockTable()
 
+    @property
+    def free_blocks(self) -> int:
+        return len(self._free)
+
+    @property
+    def reserved_blocks(self) -> int:
+        return self.num_blocks - self.free_blocks
+
+    @property
+    def live_tokens(self) -> int:
+        return sum(reservation.num_tokens for reservation in self._reservations.values())
+
     def allocate(self, request_id: str, token_count: int) -> tuple[int, ...]:
+        """Reserve the request's entire token budget, rounded up to whole blocks."""
         if token_count < 0:
             raise ValueError("token_count cannot be negative")
-        count = ceil(token_count / self.block_size)
-        if count > len(self._free):
+        if request_id in self._reservations:
+            raise ValueError(f"request_id {request_id!r} already has a reservation")
+        count = (token_count + self.block_size - 1) // self.block_size
+        if count > self.free_blocks:
             raise MemoryError("KV cache block capacity exceeded")
-        blocks = tuple(self._free.pop() for _ in range(count))
+        blocks = tuple(reversed(self._free[-count:])) if count else ()
         self.table.set_blocks(request_id, blocks)
+        if count:
+            del self._free[-count:]
+        self._reservations[request_id] = Reservation(token_count)
         return blocks
+
+    def num_tokens(self, request_id: str) -> int:
+        return self._reservations[request_id].num_tokens
+
+    def append_end(self, request_id: str, token_count: int) -> int:
+        if token_count < 1:
+            raise ValueError("token_count must be positive")
+        reservation = self._reservations[request_id]
+        end = reservation.num_tokens + token_count
+        if end > reservation.token_budget:
+            raise MemoryError("KV cache request token budget exceeded")
+        return end
+
+    def append(self, request_id: str, token_count: int) -> None:
+        """Commit written tokens within an existing reservation."""
+        end = self.append_end(request_id, token_count)
+        self._reservations[request_id].num_tokens = end
 
     def release(self, request_id: str) -> tuple[int, ...]:
         blocks = self.table.remove(request_id)
+        self._reservations.pop(request_id, None)
         self._free.extend(blocks)
         return blocks

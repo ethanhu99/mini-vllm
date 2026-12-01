@@ -1,4 +1,4 @@
-"""Maps requests to logical KV-cache block IDs."""
+"""Maps each request's logical block indices to physical KV-cache blocks."""
 
 
 class BlockTable:
