@@ -73,6 +73,7 @@ class PagedDecodeState:
 
     request_id: str
     num_cached_tokens: int
+    reservation_id: object
 
 
 # Baseline only: the shared worker will check cancellation between decode steps.
@@ -168,12 +169,16 @@ class ModelRunner:
         if not 1 <= num_tokens <= self.config.max_model_len:
             raise ValueError("prompt token count must be between 1 and max_model_len")
 
-        input_ids = torch.tensor([list(prompt_token_ids)], dtype=torch.long, device=self.device)
         cache_options = {}
-        if self.kv_cache is not None:
+        state: DecodeState | PagedDecodeState
+        pool = self.kv_cache
+        if pool is not None:
             if request_id is None:
                 raise ValueError("paged prefill requires a request reservation")
-            cache_options[self._cache_argument] = QwenPagedCache(self.kv_cache, (request_id,), (0,))
+            reservation_id = pool.validate_reservation(request_id, 0)
+            state = PagedDecodeState(request_id, num_tokens, reservation_id)
+            cache_options[self._cache_argument] = QwenPagedCache(pool, (request_id,), (0,))
+        input_ids = torch.tensor([list(prompt_token_ids)], dtype=torch.long, device=self.device)
         output = self.model(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
@@ -182,11 +187,9 @@ class ModelRunner:
             **self._prefill_options,
             **cache_options,
         )
-        state: DecodeState | PagedDecodeState
-        if self.kv_cache is not None:
+        if pool is not None:
             assert request_id is not None
-            self.kv_cache.commit(request_id)
-            state = PagedDecodeState(request_id, num_tokens)
+            pool.commit(request_id)
         else:
             state = DecodeState(self._read_cache(output), num_tokens)
         # Some models return every prompt logit. Keep only the final row alive.
@@ -195,11 +198,11 @@ class ModelRunner:
     @torch.inference_mode()
     def decode_step(self, state: DecodeState | PagedDecodeState, token_id: int) -> torch.Tensor:
         """Append a sampled token to the request's cache and predict the next token."""
+        if isinstance(state, PagedDecodeState):
+            return self._decode_paged((state,), (token_id,))[0]
         position = state.num_cached_tokens
         if position >= self.config.max_model_len:
             raise ValueError("decode step would exceed max_model_len")
-        if isinstance(state, PagedDecodeState):
-            return self._decode_paged((state,), (token_id,))[0]
 
         output = self.model(
             input_ids=torch.tensor([[token_id]], dtype=torch.long, device=self.device),
@@ -279,10 +282,15 @@ class ModelRunner:
         self, states: Sequence[PagedDecodeState], token_ids: Sequence[int]
     ) -> torch.Tensor:
         pool = self.kv_cache
-        assert pool is not None
+        if pool is None:
+            raise ValueError("paged decode requires a KV cache pool")
         request_ids = tuple(state.request_id for state in states)
         if len(set(request_ids)) != len(request_ids):
             raise ValueError("decode batch cannot include a request twice")
+        for state in states:
+            pool.validate_reservation(
+                state.request_id, state.num_cached_tokens, identity=state.reservation_id
+            )
         lengths = [state.num_cached_tokens for state in states]
         if max(lengths) >= self.config.max_model_len:
             raise ValueError("decode step would exceed max_model_len")
@@ -380,14 +388,15 @@ class ModelRunner:
             history = torch.tensor([history_ids], dtype=torch.long, device=self.device)
             scores = RepetitionPenaltyLogitsProcessor(penalty)(history, scores)
 
-        if temperature == 0:
-            return int(self._sampler.sample(scores).item())
+        if temperature > 0:
+            top_k = config.top_k if top_k is None else top_k
+            top_p = config.top_p if top_p is None else top_p
         return int(
             self._sampler.sample(
                 scores,
                 temperature,
-                top_k=config.top_k if top_k is None else top_k,
-                top_p=config.top_p if top_p is None else top_p,
+                top_k=top_k,
+                top_p=top_p,
                 generator=generator,
             ).item()
         )

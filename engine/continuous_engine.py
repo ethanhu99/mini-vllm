@@ -20,7 +20,7 @@ from transformers import TextStreamer
 from engine.config import EngineConfig
 from engine.model_runner import GenerationResult, ModelRunner
 from engine.request import FinishReason, InferenceRequest, RequestStatus
-from engine.sampling import MAX_SEED
+from engine.sampling import MAX_SEED, validate_sampling_filters
 from engine.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -130,12 +130,7 @@ class ContinuousInferenceEngine:
             raise ValueError("prompt must contain at least one non-whitespace character")
         if request.max_tokens < 1 or not isfinite(request.temperature) or request.temperature < 0:
             raise ValueError("invalid generation parameters")
-        if request.top_k is not None and (type(request.top_k) is not int or request.top_k < 0):
-            raise ValueError("top_k must be a nonnegative integer")
-        if request.top_p is not None and (
-            isinstance(request.top_p, bool) or not 0 < request.top_p <= 1
-        ):
-            raise ValueError("top_p must be greater than 0 and at most 1")
+        validate_sampling_filters(request.top_k, request.top_p)
         if request.seed is not None and (
             type(request.seed) is not int or not 0 <= request.seed <= MAX_SEED
         ):

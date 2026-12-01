@@ -1,6 +1,22 @@
+from unittest.mock import patch
+
+import pytest
 import torch
 
 from engine.sampling import Sampler
+
+
+@pytest.fixture(
+    params=[
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable"),
+        ),
+    ]
+)
+def device(request):
+    return request.param
 
 
 def test_sampler_uses_argmax_when_temperature_is_zero():
@@ -21,6 +37,43 @@ def test_top_p_is_applied_after_top_k():
     assert set(unfiltered.tolist()) == {0, 1, 2}
 
 
-def test_small_positive_temperature_keeps_maximum_logits_valid():
-    logits = torch.tensor([0.0, 1.0, 0.5])
+def test_small_positive_temperature_keeps_maximum_logits_valid(device):
+    logits = torch.tensor([0.0, 1.0, 0.5], device=device)
     assert Sampler().sample(logits, temperature=1e-300).item() == 1
+    assert Sampler().sample(logits, temperature=5e-324).item() == 1
+
+
+@pytest.mark.parametrize(
+    ("values", "dtype", "temperature"),
+    [
+        ([-60000.0, 60000.0], torch.float16, 60000.0),
+        ([-3e38, 3e38], torch.bfloat16, 3e38),
+        ([-3e38, 3e38], torch.float32, 3e38),
+        ([-3e38, 3e38], torch.float32, 6e38),
+        ([0.0, 1e-39], torch.float32, 1e-40),
+    ],
+)
+def test_temperature_scaling_preserves_finite_distribution(values, dtype, temperature, device):
+    logits = torch.tensor(values, dtype=dtype)
+    expected = torch.softmax(logits.double() / temperature, dim=-1)
+    with patch.object(torch, "multinomial", wraps=torch.multinomial) as draw:
+        Sampler().sample(logits.to(device), temperature)
+    probabilities = draw.call_args.args[0][0].cpu()
+    torch.testing.assert_close(probabilities.double(), expected, rtol=1e-5, atol=1e-7)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"top_p": 0.0},
+        {"top_p": 1.1},
+        {"top_p": float("nan")},
+        {"top_p": True},
+        {"top_k": -1},
+        {"top_k": True},
+    ],
+)
+def test_sampler_rejects_invalid_explicit_filters(temperature, options):
+    with pytest.raises(ValueError, match=next(iter(options))):
+        Sampler().sample(torch.tensor([0.0, 1.0]), temperature, **options)

@@ -93,6 +93,12 @@ class KVCache:
     def live_tokens(self) -> int:
         return self._blocks.live_tokens
 
+    def validate_reservation(
+        self, request_id: str, num_tokens: int, *, identity: object | None = None
+    ) -> object:
+        """Check committed length and, for decode, the reservation captured at prefill."""
+        return self._blocks.validate_reservation(request_id, num_tokens, identity=identity)
+
     def reserve(self, request_id: str, token_budget: int) -> None:
         blocks = self._blocks.allocate(request_id, token_budget)
         block_size = self._blocks.block_size

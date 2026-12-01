@@ -1,3 +1,4 @@
+from copy import copy
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -217,12 +218,8 @@ def test_step_runner_checks_context_limit(fake_backend):
         runner.decode_step(state, 3)
 
 
-@pytest.mark.parametrize("paged", [False, True])
-def test_batched_decode_matches_independent_requests_when_membership_changes(
-    fake_backend,
-    monkeypatch,
-    paged,
-):
+@pytest.fixture
+def tiny_qwen(fake_backend, monkeypatch):
     model = Qwen2ForCausalLM(
         Qwen2Config(
             vocab_size=32,
@@ -238,6 +235,12 @@ def test_batched_decode_matches_independent_requests_when_membership_changes(
         "from_pretrained",
         lambda *args, **kwargs: model,
     )
+    return model
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_batched_decode_matches_independent_requests_when_membership_changes(tiny_qwen, paged):
+    model = tiny_qwen
     reference = build_engine().model_runner
     runner = model_runner_module.ModelRunner(
         EngineConfig(
@@ -285,3 +288,60 @@ def test_batched_decode_matches_independent_requests_when_membership_changes(
                     torch.testing.assert_close(actual, expected[0].transpose(0, 1))
             runner.kv_cache.release(str(row))
         assert runner.kv_cache.live_tokens == runner.kv_cache.reserved_blocks == 0
+
+
+def test_paged_decode_rejects_released_and_reused_states_before_any_writes(tiny_qwen):
+    runner = model_runner_module.ModelRunner(
+        EngineConfig(device="cpu", use_paged_kv_cache=True, kv_cache_budget_bytes=16 * 1024)
+    )
+    pool = runner.kv_cache
+
+    pool.reserve("reused", 8)
+    _, stale = runner.prefill([1, 2], request_id="reused")
+    pool.release("reused")
+    with pytest.raises(ValueError, match="stale KV cache reservation"):
+        runner.decode_step(stale, 3)
+
+    pool.reserve("reused", 8)
+    _, replacement = runner.prefill([3, 4], request_id="reused")
+    pool.reserve("peer", 8)
+    _, peer = runner.prefill([5, 6, 7], request_id="peer")
+    history = {
+        (name, layer): pool.gather_layer(name, layer)
+        for name in ("reused", "peer")
+        for layer in range(2)
+    }
+    with patch.object(tiny_qwen, "forward", wraps=tiny_qwen.forward) as forward:
+        with pytest.raises(ValueError, match="cached length"):
+            runner.prefill([3, 4], request_id="reused")
+        with pytest.raises(ValueError, match="stale KV cache reservation"):
+            runner.decode_step(stale, 8)
+        with pytest.raises(ValueError, match="stale KV cache reservation"):
+            runner.decode_batch([(peer, 9), (stale, 8)])
+        forward.assert_not_called()
+    assert pool.live_tokens == 5
+    for (name, layer), expected in history.items():
+        for actual, original in zip(pool.gather_layer(name, layer), expected, strict=True):
+            torch.testing.assert_close(actual, original)
+
+    old_position = copy(replacement)
+    runner.decode_batch([(peer, 9), (replacement, 8)])
+    with pytest.raises(ValueError, match="cached length"):
+        runner.decode_step(old_position, 10)
+    assert pool.live_tokens == 7
+    assert (peer.num_cached_tokens, replacement.num_cached_tokens) == (4, 3)
+
+
+def test_runner_uses_model_filter_defaults_when_omitted(fake_backend):
+    model, _ = fake_backend
+    model.generation_config.top_k = 1
+    model.generation_config.top_p = 0.8
+    runner = build_engine().model_runner
+
+    with patch.object(runner._sampler, "sample", wraps=runner._sampler.sample) as sample:
+        assert runner.sample_next_token(torch.tensor([0.0, 1.0, 2.0]), [0], 0.7) == 2
+        assert sample.call_args.kwargs["top_k"] == 1
+        assert sample.call_args.kwargs["top_p"] == 0.8
+
+    with pytest.raises(ValueError, match="top_p"):
+        runner.sample_next_token(torch.tensor([0.0, 1.0, 2.0]), [0], 0.0, top_p=0.0)

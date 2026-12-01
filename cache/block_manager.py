@@ -1,6 +1,6 @@
 """Allocates fixed-size cache blocks to requests."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from cache.block_table import BlockTable
 
@@ -11,6 +11,7 @@ DEFAULT_BLOCK_SIZE = 16
 class Reservation:
     token_budget: int
     num_tokens: int = 0
+    identity: object = field(default_factory=object, init=False, repr=False)
 
 
 class BlockManager:
@@ -55,6 +56,16 @@ class BlockManager:
 
     def num_tokens(self, request_id: str) -> int:
         return self._reservations[request_id].num_tokens
+
+    def validate_reservation(
+        self, request_id: str, num_tokens: int, *, identity: object | None = None
+    ) -> object:
+        reservation = self._reservations.get(request_id)
+        if reservation is None or (identity is not None and reservation.identity is not identity):
+            raise ValueError(f"stale KV cache reservation for request {request_id!r}")
+        if reservation.num_tokens != num_tokens:
+            raise ValueError(f"KV cache cached length does not match for request {request_id!r}")
+        return reservation.identity
 
     def append_end(self, request_id: str, token_count: int) -> int:
         if token_count < 1:
