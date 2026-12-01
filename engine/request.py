@@ -7,7 +7,7 @@ from enum import Enum, auto
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from engine.model_runner import DecodeState
+    from engine.model_runner import DecodeState, PagedDecodeState
 
 
 class RequestStatus(Enum):
@@ -28,7 +28,7 @@ class InferenceRequest:
     temperature: float = 0.0
     deadline: float | None = None
     # An admitted request is in prefill until its decode state is available.
-    decode_state: DecodeState | None = None
+    decode_state: DecodeState | PagedDecodeState | None = None
     finish_reason: str | None = None
 
     def start(self) -> None:

@@ -174,9 +174,11 @@ def test_step_runner_checks_context_limit(fake_backend):
         runner.decode_step(state, 3)
 
 
+@pytest.mark.parametrize("paged", [False, True])
 def test_batched_decode_matches_independent_requests_when_membership_changes(
     fake_backend,
     monkeypatch,
+    paged,
 ):
     model = Qwen2ForCausalLM(
         Qwen2Config(
@@ -193,10 +195,27 @@ def test_batched_decode_matches_independent_requests_when_membership_changes(
         "from_pretrained",
         lambda *args, **kwargs: model,
     )
-    runner = build_engine().model_runner
-    prompts = [[1, 2], [3, 4, 5, 6, 7], [8, 9, 10]]
-    states = [runner.prefill(prompt)[1] for prompt in prompts]
-    references = [runner.prefill(prompt)[1] for prompt in prompts]
+    reference = build_engine().model_runner
+    runner = model_runner_module.ModelRunner(
+        EngineConfig(
+            model_name="tiny-local-test",
+            device="cpu",
+            use_paged_kv_cache=paged,
+            kv_cache_budget_bytes=16 * 1024,
+        )
+    )
+    prompts = [[1, 2], list(range(1, 18)), [8, 9, 10]]
+    states, references = [], []
+    for row, prompt in enumerate(prompts):
+        options = {}
+        if runner.kv_cache is not None:
+            options["request_id"] = str(row)
+            runner.kv_cache.reserve(str(row), len(prompt) + 4)
+        expected, reference_state = reference.prefill(prompt)
+        logits, state = runner.prefill(prompt, **options)
+        torch.testing.assert_close(logits, expected)
+        states.append(state)
+        references.append(reference_state)
 
     for requests in [[(1, 11), (0, 12)], [(2, 13), (1, 14)], [(1, 15)]]:
         with patch.object(model, "forward", wraps=model.forward) as forward:
@@ -204,7 +223,7 @@ def test_batched_decode_matches_independent_requests_when_membership_changes(
             forward.assert_called_once()
 
         expected = torch.stack(
-            [runner.decode_step(references[index], token) for index, token in requests]
+            [reference.decode_step(references[index], token) for index, token in requests]
         )
         torch.testing.assert_close(actual, expected)
         assert [state.num_cached_tokens for state in states] == [
@@ -213,3 +232,13 @@ def test_batched_decode_matches_independent_requests_when_membership_changes(
 
     with pytest.raises(ValueError, match="request twice"):
         runner.decode_batch([(states[0], 16), (states[0], 17)])
+    if runner.kv_cache is not None:
+        for row, state in enumerate(references):
+            for layer, (keys, values) in enumerate(
+                reference._dense_cache_layers(state.cache, rows=1, width=state.num_cached_tokens)
+            ):
+                paged_kv = runner.kv_cache.gather_layer(str(row), layer)
+                for actual, expected in zip(paged_kv, (keys, values), strict=True):
+                    torch.testing.assert_close(actual, expected[0].transpose(0, 1))
+            runner.kv_cache.release(str(row))
+        assert runner.kv_cache.live_tokens == runner.kv_cache.reserved_blocks == 0

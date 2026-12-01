@@ -55,6 +55,7 @@ class GenerationHandle:
         self.result.set_running_or_notify_cancel()
         self.started_at = 0.0
         self.first_token_at: float | None = None
+        self.waited_for_cache = False
         self._tokens: Queue[int] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
@@ -106,6 +107,8 @@ class ContinuousInferenceEngine:
         self.config = config
         self.scheduler = Scheduler(config.max_num_seqs)
         self.model_runner = ModelRunner(config)
+        self.kv_cache = self.model_runner.kv_cache if config.use_paged_kv_cache else None
+        self.cache_capacity_stalls = 0
         self._condition = Condition()
         self._closing = Event()
         self._pending: deque[GenerationHandle] = deque()
@@ -204,13 +207,15 @@ class ContinuousInferenceEngine:
         with self._condition:
             if not self._pending or len(self._active) >= self.config.max_num_seqs:
                 return
-            handle = self._pending.popleft()
+            handle = self._pending[0]
         if self._cancel_if_needed(handle):
             return
         request = handle.request
         try:
-            request.prompt_token_ids = self.model_runner.tokenizer(request.prompt).input_ids
-            if len(request.prompt_token_ids) + request.max_tokens > self.config.max_model_len:
+            if not handle.waited_for_cache:
+                request.prompt_token_ids = self.model_runner.tokenizer(request.prompt).input_ids
+            token_budget = len(request.prompt_token_ids) + request.max_tokens
+            if token_budget > self.config.max_model_len:
                 self._retire(
                     handle, "error", ValueError("prompt plus max_tokens exceeds max_model_len")
                 )
@@ -220,11 +225,33 @@ class ContinuousInferenceEngine:
                 return
             if self._cancel_if_needed(handle):
                 return
+            pool = self.kv_cache
+            if pool is not None:
+                if token_budget > pool.capacity_tokens:
+                    self._retire(
+                        handle,
+                        "error",
+                        ValueError("prompt plus max_tokens exceeds KV pool capacity"),
+                    )
+                    return
+                try:
+                    pool.reserve(request.request_id, token_budget)
+                except MemoryError:
+                    # Keep the FIFO head waiting while admitted requests continue to decode.
+                    if not handle.waited_for_cache:
+                        self.cache_capacity_stalls += 1
+                        handle.waited_for_cache = True
+                    return
+            with self._condition:
+                self._pending.popleft()
             self.scheduler.add_request(request)
             self.scheduler.schedule()
             self._active[request.request_id] = handle
             handle.started_at = monotonic()
-            logits, request.decode_state = self.model_runner.prefill(request.prompt_token_ids)
+            cache_options = {"request_id": request.request_id} if pool is not None else {}
+            logits, request.decode_state = self.model_runner.prefill(
+                request.prompt_token_ids, **cache_options
+            )
         except Exception:
             logger.exception("Prefill failed for request %s", request.request_id)
             self._retire(handle, "error", RuntimeError("prefill failed"))
@@ -293,6 +320,9 @@ class ContinuousInferenceEngine:
     ) -> None:
         request = handle.request
         active = self._active.pop(request.request_id, None)
+        if self.kv_cache is not None:
+            # GPU reads and writes run on the worker's one stream, including after reuse.
+            self.kv_cache.release(request.request_id)
         request.decode_state = None
         request.finish_reason = reason
         if isinstance(outcome, Exception):
@@ -303,6 +333,9 @@ class ContinuousInferenceEngine:
         else:
             self.scheduler.complete(request.request_id)
         with self._condition:
+            if active is None:
+                with suppress(ValueError):
+                    self._pending.remove(handle)
             del self._jobs[request.request_id]
         if isinstance(outcome, Exception):
             handle.result.set_exception(outcome)

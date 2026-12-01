@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from inspect import signature
 from threading import Event, Thread
 from time import perf_counter
+from uuid import uuid4
 
 import torch
 from torch.nn.functional import pad
@@ -23,7 +24,9 @@ from transformers import (
 )
 from transformers.cache_utils import Cache, DynamicCache
 
+from cache.kv_cache import KVCache
 from engine.config import EngineConfig
+from engine.qwen_cache import QwenPagedCache
 from engine.sampling import Sampler
 
 
@@ -47,8 +50,15 @@ class GenerationResult:
 class DecodeState:
     """Transformers cache and next input position for one unpadded request."""
 
-    # Temporary: the GPU KV pool will store this history in blocks tracked per request.
     cache: Cache | tuple[tuple[torch.Tensor, ...], ...]
+    num_cached_tokens: int
+
+
+@dataclass(slots=True)
+class PagedDecodeState:
+    """Request reservation and next input position in the engine KV pool."""
+
+    request_id: str
     num_cached_tokens: int
 
 
@@ -98,40 +108,72 @@ class ModelRunner:
         forward_parameters = signature(self.model.forward).parameters
         # Temporary: support both Transformers cache argument names in the dense cache adapter.
         self._cache_argument = "cache" if "cache" in forward_parameters else "past_key_values"
-        self._prefill_options = {"logits_to_keep": 1} if "logits_to_keep" in forward_parameters else {}
+        self._prefill_options = (
+            {"logits_to_keep": 1} if "logits_to_keep" in forward_parameters else {}
+        )
         self._sampler = Sampler()
         self.model.eval()
+        self.kv_cache = None
+        if config.use_paged_kv_cache:
+            model_config = self.model.config
+            layer_types = getattr(model_config, "layer_types", None) or ()
+            if (
+                model_config.model_type != "qwen2"
+                or getattr(model_config, "use_sliding_window", False)
+                or any(layer_type != "full_attention" for layer_type in layer_types)
+            ):
+                raise ValueError("paged KV cache requires Qwen2 with full attention")
+            self.kv_cache = KVCache.from_model_config(
+                model_config,
+                budget_bytes=config.kv_cache_budget_bytes,
+                dtype=dtype,
+                device=self.device,
+            )
         self._synchronize()
         self.model_load_time_seconds = perf_counter() - load_start
 
     @torch.inference_mode()
-    def prefill(self, prompt_token_ids: Sequence[int]) -> tuple[torch.Tensor, DecodeState]:
+    def prefill(
+        self, prompt_token_ids: Sequence[int], *, request_id: str | None = None
+    ) -> tuple[torch.Tensor, DecodeState | PagedDecodeState]:
         """Cache the prompt and return its next-token logits and fresh request state."""
         num_tokens = len(prompt_token_ids)
         if not 1 <= num_tokens <= self.config.max_model_len:
             raise ValueError("prompt token count must be between 1 and max_model_len")
 
         input_ids = torch.tensor([list(prompt_token_ids)], dtype=torch.long, device=self.device)
+        cache_options = {}
+        if self.kv_cache is not None:
+            if request_id is None:
+                raise ValueError("paged prefill requires a request reservation")
+            cache_options[self._cache_argument] = QwenPagedCache(self.kv_cache, (request_id,), (0,))
         output = self.model(
             input_ids=input_ids,
             attention_mask=torch.ones_like(input_ids),
             use_cache=True,
             return_dict=True,
             **self._prefill_options,
+            **cache_options,
         )
-        # Temporary: retain the cache created by Transformers until prefill writes to GPU blocks.
-        state = DecodeState(self._read_cache(output), num_tokens)
+        state: DecodeState | PagedDecodeState
+        if self.kv_cache is not None:
+            assert request_id is not None
+            self.kv_cache.commit(request_id)
+            state = PagedDecodeState(request_id, num_tokens)
+        else:
+            state = DecodeState(self._read_cache(output), num_tokens)
         # Some models return every prompt logit. Keep only the final row alive.
         return output.logits[0, -1].clone(), state
 
     @torch.inference_mode()
-    def decode_step(self, state: DecodeState, token_id: int) -> torch.Tensor:
+    def decode_step(self, state: DecodeState | PagedDecodeState, token_id: int) -> torch.Tensor:
         """Append a sampled token to the request's cache and predict the next token."""
         position = state.num_cached_tokens
         if position >= self.config.max_model_len:
             raise ValueError("decode step would exceed max_model_len")
+        if isinstance(state, PagedDecodeState):
+            return self._decode_paged((state,), (token_id,))[0]
 
-        # Temporary: Transformers grows the dense cache here. GPU decode will append to blocks.
         output = self.model(
             input_ids=torch.tensor([[token_id]], dtype=torch.long, device=self.device),
             attention_mask=torch.ones((1, position + 1), dtype=torch.long, device=self.device),
@@ -145,7 +187,9 @@ class ModelRunner:
         return output.logits[0, -1]
 
     @torch.inference_mode()
-    def decode_batch(self, requests: Sequence[tuple[DecodeState, int]]) -> torch.Tensor:
+    def decode_batch(
+        self, requests: Sequence[tuple[DecodeState | PagedDecodeState, int]]
+    ) -> torch.Tensor:
         """Advance active requests once and return one logits row per input pair."""
         if not requests:
             raise ValueError("decode batch must contain at least one request")
@@ -156,13 +200,18 @@ class ModelRunner:
         states, token_ids = zip(*requests, strict=True)
         if len({id(state) for state in states}) != len(states):
             raise ValueError("decode batch cannot include a request twice")
+        if self.kv_cache is not None:
+            if not all(isinstance(state, PagedDecodeState) for state in states):
+                raise ValueError("paged decode requires paged request states")
+            return self._decode_paged(states, token_ids)
+        if not all(isinstance(state, DecodeState) for state in states):
+            raise ValueError("dense decode requires dense request states")
         lengths = [state.num_cached_tokens for state in states]
         width = max(lengths)
         if width >= self.config.max_model_len:
             raise ValueError("decode step would exceed max_model_len")
 
-        # Temporary: assemble padded Transformers caches for a mixed-length forward.
-        # With GPU KV blocks, attention will read each request's history via its block table.
+        # Baseline: assemble padded Transformers caches for a mixed-length forward.
         with record_function("decode_batch.pack_kv"):
             histories = [
                 self._dense_cache_layers(state.cache, rows=1, width=length)
@@ -177,20 +226,9 @@ class ModelRunner:
                 packed_layers.append((packed_keys, packed_values))
             packed_cache = self._make_cache(packed_layers, states[0].cache)
 
-        positions = torch.tensor(lengths, dtype=torch.long, device=self.device).unsqueeze(1)
-        # Cached tokens are right-aligned, but rotary positions count only real tokens.
-        attention_mask = torch.arange(width + 1, device=self.device) >= width - positions
-        output = self.model(
-            input_ids=torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(1),
-            attention_mask=attention_mask,
-            position_ids=positions,
-            use_cache=True,
-            return_dict=True,
-            **{self._cache_argument: packed_cache},
-        )
+        output = self._decode_forward(token_ids, lengths, packed_cache)
 
-        # Temporary: rebuild each request's Transformers cache after the forward.
-        # With GPU KV blocks, new K/V will be written directly to each request's blocks.
+        # Baseline: rebuild each request's Transformers cache after the forward.
         with record_function("decode_batch.unpack_kv"):
             layers = self._dense_cache_layers(
                 self._read_cache(output), rows=len(states), width=width + 1
@@ -210,7 +248,44 @@ class ModelRunner:
             state.num_cached_tokens += 1
         return output.logits[:, -1]
 
-    # The next three helpers belong to the temporary dense Transformers cache adapter.
+    def _decode_paged(
+        self, states: Sequence[PagedDecodeState], token_ids: Sequence[int]
+    ) -> torch.Tensor:
+        pool = self.kv_cache
+        assert pool is not None
+        request_ids = tuple(state.request_id for state in states)
+        if len(set(request_ids)) != len(request_ids):
+            raise ValueError("decode batch cannot include a request twice")
+        lengths = [state.num_cached_tokens for state in states]
+        if max(lengths) >= self.config.max_model_len:
+            raise ValueError("decode step would exceed max_model_len")
+        output = self._decode_forward(
+            token_ids, lengths, QwenPagedCache(pool, request_ids, lengths)
+        )
+        for state in states:
+            pool.commit(state.request_id)
+            state.num_cached_tokens += 1
+        return output.logits[:, -1]
+
+    def _decode_forward(
+        self,
+        token_ids: Sequence[int],
+        lengths: Sequence[int],
+        cache: Cache | tuple[tuple[torch.Tensor, ...], ...],
+    ):
+        positions = torch.tensor(lengths, dtype=torch.long, device=self.device).unsqueeze(1)
+        width = max(lengths)
+        # Cached tokens are right-aligned, but rotary positions count only real tokens.
+        attention_mask = torch.arange(width + 1, device=self.device) >= width - positions
+        return self.model(
+            input_ids=torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(1),
+            attention_mask=attention_mask,
+            position_ids=positions,
+            use_cache=True,
+            return_dict=True,
+            **{self._cache_argument: cache},
+        )
+
     @staticmethod
     def _pack_cache_rows(rows: Sequence[torch.Tensor], left_padding: Sequence[int]) -> torch.Tensor:
         padded_rows = [
@@ -292,19 +367,28 @@ class ModelRunner:
         if len(prompt_token_ids) + max_new_tokens > self.config.max_model_len:
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
 
-        logits, state = self.prefill(prompt_token_ids)
-        eos_ids = self.eos_token_ids
-        prompt_ids = list(prompt_token_ids)
-        output_ids: list[int] = []
-        for step in range(max_new_tokens):
-            token_id = self.sample_next_token(logits, prompt_ids + output_ids, temperature=0.0)
-            output_ids.append(token_id)
-            if token_id in eos_ids or step + 1 == max_new_tokens:
-                break
-            logits = self.decode_step(state, token_id)
-        return output_ids
+        request_id = None
+        if self.kv_cache is not None:
+            request_id = uuid4().hex
+            self.kv_cache.reserve(request_id, len(prompt_token_ids) + max_new_tokens)
+        try:
+            logits, state = self.prefill(prompt_token_ids, request_id=request_id)
+            eos_ids = self.eos_token_ids
+            prompt_ids = list(prompt_token_ids)
+            output_ids: list[int] = []
+            for step in range(max_new_tokens):
+                token_id = self.sample_next_token(logits, prompt_ids + output_ids, temperature=0.0)
+                output_ids.append(token_id)
+                if token_id in eos_ids or step + 1 == max_new_tokens:
+                    break
+                logits = self.decode_step(state, token_id)
+            return output_ids
+        finally:
+            if request_id is not None:
+                assert self.kv_cache is not None
+                self.kv_cache.release(request_id)
 
-    # Temporary: recover Transformers-owned cache state for the step runner.
+    # Baseline: recover Transformers-owned cache state for the dense step runner.
     def _read_cache(self, output) -> Cache | tuple[tuple[torch.Tensor, ...], ...]:
         cache = getattr(output, "cache", None)
         if cache is None:

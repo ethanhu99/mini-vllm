@@ -9,6 +9,7 @@ import torch
 from starlette.datastructures import State
 
 from api.server import app
+from cache.kv_cache import KVCache
 from engine import continuous_engine
 from engine.config import EngineConfig
 from engine.continuous_engine import (
@@ -16,7 +17,7 @@ from engine.continuous_engine import (
     GenerationQueueFull,
     SlowStreamConsumer,
 )
-from engine.request import InferenceRequest
+from engine.request import InferenceRequest, RequestStatus
 
 
 class FakeRunner:
@@ -34,7 +35,7 @@ class FakeRunner:
     def decode(self, ids, *, skip_special_tokens):
         return "".join(f"{chr(token)} " for token in ids if token or not skip_special_tokens)
 
-    def prefill(self, prompt_ids):
+    def prefill(self, prompt_ids, *, request_id=None):
         name = chr(prompt_ids[0])
         self.prefills.append(name)
         self.before_prefill(name)
@@ -229,6 +230,87 @@ def test_worker_releases_cache_and_recovers_after_decode_failure(worker):
     fake.before_decode = lambda names: None
     recovered = engine.submit(new_request("E", max_tokens=2), Event())
     assert recovered.result.result(timeout=5).text == "e e "
+
+
+def test_paged_admission_stalls_and_releases_reservations(monkeypatch):
+    fake = FakeRunner()
+    pool = fake.kv_cache = KVCache(
+        num_layers=2,
+        num_kv_heads=1,
+        head_dim=1,
+        num_blocks=2,
+        block_size=4,
+        dtype=torch.float32,
+        device="cpu",
+    )
+    monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: fake)
+    engine = ContinuousInferenceEngine(
+        EngineConfig(
+            device="cpu",
+            max_num_seqs=2,
+            max_model_len=16,
+            use_paged_kv_cache=True,
+        )
+    )
+    prefilling, finish_prefill, decoding, finish_decode = (Event() for _ in range(4))
+    cancel = Event()
+
+    def before_prefill(name):
+        keys = torch.ones((1, 1, 1))
+        pool.append_layer(name, 0, keys, keys)
+        if name == "F":
+            raise RuntimeError("partial prefill")
+        pool.append_layer(name, 1, keys, keys)
+        pool.commit(name)
+        if name == "A":
+            prefilling.set()
+            assert finish_prefill.wait(5)
+
+    def before_decode(names):
+        if "A" in names:
+            decoding.set()
+            assert finish_decode.wait(5)
+        if "D" in names:
+            raise RuntimeError("decode failed")
+
+    fake.before_prefill = before_prefill
+    fake.before_decode = before_decode
+    try:
+        active = engine.submit(new_request("A", max_tokens=7), cancel)
+        assert prefilling.wait(5)
+        queued = engine.submit(new_request("B", max_tokens=2), Event())
+        finish_prefill.set()
+        assert decoding.wait(5)
+        assert queued.request.status is RequestStatus.WAITING
+        assert engine.cache_capacity_stalls == 1
+        assert pool.free_blocks == 0
+        cancel.set()
+        finish_decode.set()
+        with pytest.raises(RuntimeError, match="cancelled"):
+            active.result.result(timeout=5)
+        assert queued.result.result(timeout=5).text == "b "
+        assert pool.free_blocks == 2
+
+        oversized = engine.submit(new_request("X", max_tokens=8), Event())
+        with pytest.raises(ValueError, match="exceeds KV pool capacity"):
+            oversized.result.result(timeout=5)
+        assert "X" not in fake.prefills
+
+        for _ in range(3):
+            failed = engine.submit(new_request("F", max_tokens=7), Event())
+            with pytest.raises(RuntimeError, match="prefill failed"):
+                failed.result.result(timeout=5)
+            failed = engine.submit(new_request("D", max_tokens=7), Event())
+            with pytest.raises(RuntimeError, match="decode failed"):
+                failed.result.result(timeout=5)
+            recovered = engine.submit(new_request("E", max_tokens=1), Event())
+            assert recovered.result.result(timeout=5).text == "e "
+            assert pool.free_blocks == 2
+            assert pool.live_tokens == pool.reserved_blocks == 0
+    finally:
+        finish_prefill.set()
+        finish_decode.set()
+        engine.close()
 
 
 def test_slow_stream_fails_without_stalling_other_requests(worker):

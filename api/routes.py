@@ -52,8 +52,10 @@ def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
             implementations = {
                 "microbatch": InferenceEngine,
                 "continuous": ContinuousInferenceEngine,
+                "continuous-paged": ContinuousInferenceEngine,
             }
-            app.state.engine = implementations[backend](EngineConfig())
+            config = EngineConfig(use_paged_kv_cache=backend == "continuous-paged")
+            app.state.engine = implementations[backend](config)
         return app.state.engine
 
 

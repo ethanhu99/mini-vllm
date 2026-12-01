@@ -14,3 +14,5 @@ class EngineConfig:
     batch_wait_seconds: float = 0.01
     max_pending_requests: int = 64
     stream_buffer_tokens: int = 32
+    use_paged_kv_cache: bool = False
+    kv_cache_budget_bytes: int = 448 * 1024**2

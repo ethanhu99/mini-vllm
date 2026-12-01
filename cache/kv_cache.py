@@ -81,6 +81,10 @@ class KVCache:
         return self._blocks.free_blocks
 
     @property
+    def capacity_tokens(self) -> int:
+        return self._blocks.num_blocks * self._blocks.block_size
+
+    @property
     def reserved_blocks(self) -> int:
         return self._blocks.reserved_blocks
 

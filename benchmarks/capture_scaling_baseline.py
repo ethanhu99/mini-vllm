@@ -1,4 +1,4 @@
-"""Measure long contexts, open-loop SSE arrivals, and prefill on the current backend."""
+"""Measure long contexts, open-loop SSE arrivals, and prefill with dense or paged KV."""
 
 import argparse
 import hashlib
@@ -89,6 +89,9 @@ def read_stream(url, prompt, max_tokens, submitted, published):
         "started_at": started,
         "input_tokens": result.prompt_tokens,
         "output_tokens": result.generated_tokens,
+        "output_token_ids_sha256": hashlib.sha256(
+            json.dumps(handle.request.output_token_ids).encode()
+        ).hexdigest(),
         "queue_admission_ms": round((handle.started_at - enqueued_at) * 1_000, 3),
         "time_to_first_token_ms": round((handle.first_token_at - enqueued_at) * 1_000, 3),
         "time_to_first_text_ms": None
@@ -155,6 +158,14 @@ def summarize_rounds(rounds, *, tail=False):
         )
     }
     metrics["inter_token_ms"] = [value for row in good for value in row["inter_token_ms"]]
+    cache = [row["kv_cache"] for row in rounds if "kv_cache" in row]
+    if cache:
+        summary["kv_cache"] = {
+            "peak_live_tokens": max(row["peak_live_tokens"] for row in cache),
+            "peak_reserved_blocks": max(row["peak_reserved_blocks"] for row in cache),
+            "min_free_blocks": min(row["min_free_blocks"] for row in cache),
+            "capacity_stalls": sum(row["capacity_stalls"] for row in cache),
+        }
     for name, values in metrics.items():
         if values:
             summary[f"median_{name}"] = round(median(values), 3)
@@ -167,6 +178,8 @@ def run_http(engine, prompts):
     submitted = {}
     published = defaultdict(list)
     submit, publish = engine.submit, GenerationHandle.publish
+    pool = engine.kv_cache
+    peak_live_tokens = peak_reserved_blocks = 0
 
     def observe_submit(request, *args, **kwargs):
         started = monotonic()
@@ -175,7 +188,11 @@ def run_http(engine, prompts):
         return handle
 
     def observe_publish(handle, token_id):
+        nonlocal peak_live_tokens, peak_reserved_blocks
         published[handle.request.request_id].append(monotonic())
+        if pool is not None:
+            peak_live_tokens = max(peak_live_tokens, pool.live_tokens)
+            peak_reserved_blocks = max(peak_reserved_blocks, pool.reserved_blocks)
         publish(handle, token_id)
 
     app.state.engine = engine
@@ -191,15 +208,30 @@ def run_http(engine, prompts):
         def request(prompt, cap):
             return read_stream(base_url + "/stream", prompt, cap, submitted, published)
 
+        def run(plan, *, burst):
+            nonlocal peak_live_tokens, peak_reserved_blocks
+            peak_live_tokens = peak_reserved_blocks = 0
+            start_stalls = engine.cache_capacity_stalls
+            start_free = pool.free_blocks if pool is not None else 0
+            sample = timed_requests(device, clients, request, plan, burst=burst)
+            if pool is not None:
+                if pool.live_tokens or pool.reserved_blocks or pool.free_blocks != start_free:
+                    raise RuntimeError("KV pool did not return to its starting occupancy")
+                sample["kv_cache"] = {
+                    "peak_live_tokens": peak_live_tokens,
+                    "peak_reserved_blocks": peak_reserved_blocks,
+                    "min_free_blocks": start_free - peak_reserved_blocks,
+                    "capacity_stalls": engine.cache_capacity_stalls - start_stalls,
+                    "end_free_blocks": pool.free_blocks,
+                }
+            return sample
+
         for length in LENGTHS:
             for concurrency in CONCURRENCIES:
                 plan = [(0.0, prompts[length], SWEEP_OUTPUT_CAP)] * concurrency
                 for _ in range(SWEEP_WARMUPS):
-                    timed_requests(device, clients, request, plan, burst=True)
-                rounds = [
-                    timed_requests(device, clients, request, plan, burst=True)
-                    for _ in range(SWEEP_ROUNDS)
-                ]
+                    run(plan, burst=True)
+                rounds = [run(plan, burst=True) for _ in range(SWEEP_ROUNDS)]
                 for row in (r for round_ in rounds for r in round_["requests"] if "error" not in r):
                     if row["input_tokens"] != length:
                         raise RuntimeError("server prompt length differs from sweep workload")
@@ -208,7 +240,7 @@ def run_http(engine, prompts):
                         "prompt_tokens": length,
                         "concurrency": concurrency,
                         "rounds": rounds,
-                        "summary": summarize_rounds(rounds),
+                        "summary": summarize_rounds(rounds, tail=True),
                     }
                 )
                 print(f"Sweep {length} tokens x {concurrency} requests complete", flush=True)
@@ -218,15 +250,13 @@ def run_http(engine, prompts):
                 (index / rate, prompts[LENGTHS[index % len(LENGTHS)]], 12 if index % 2 == 0 else 32)
                 for index in range(ARRIVAL_REQUESTS)
             ]
-            timed_requests(
-                device, clients, request, workload[:ARRIVAL_WARMUP_REQUESTS], burst=False
-            )
-            run = timed_requests(device, clients, request, workload, burst=False)
+            run(workload[:ARRIVAL_WARMUP_REQUESTS], burst=False)
+            sample = run(workload, burst=False)
             sustained.append(
                 {
                     "requests_per_second": rate,
-                    "run": run,
-                    "summary": summarize_rounds([run], tail=True),
+                    "run": sample,
+                    "summary": summarize_rounds([sample], tail=True),
                 }
             )
             print(f"Sustained {rate} requests/s complete", flush=True)
@@ -235,6 +265,7 @@ def run_http(engine, prompts):
 
 def run_prefill(runner, prompt_ids):
     results = []
+    pool = runner.kv_cache
     for length, ids in prompt_ids.items():
         samples = []
         for index in range(PREFILL_WARMUPS + PREFILL_ROUNDS):
@@ -243,7 +274,14 @@ def run_prefill(runner, prompt_ids):
             with measure_gpu_memory(runner.device) as memory:
                 started = monotonic()
                 start.record()
-                result = runner.prefill(ids)
+                if pool is None:
+                    result = runner.prefill(ids)
+                else:
+                    pool.reserve("prefill-benchmark", length)
+                    try:
+                        result = runner.prefill(ids, request_id="prefill-benchmark")
+                    finally:
+                        pool.release("prefill-benchmark")
                 end.record()
                 end.synchronize()
                 wall_ms = (monotonic() - started) * 1_000
@@ -276,11 +314,13 @@ def run_prefill(runner, prompt_ids):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--backend", choices=("dense", "paged"), default="dense")
     args = parser.parse_args()
     reference_bytes = REFERENCE.read_bytes()
     reference = json.loads(reference_bytes)
     metadata = reference["metadata"]
     config = EngineConfig(**metadata["engine"])
+    config.use_paged_kv_cache = args.backend == "paged"
     revision = metadata["model_and_tokenizer_revision"]
     model_id = config.model_name
     config.model_name = snapshot_download(model_id, revision=revision, local_files_only=True)
@@ -301,7 +341,9 @@ def main():
         "metadata": {
             "captured_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
             "base_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-            "backend": "continuous batching with dense Transformers KV caches",
+            "backend": "continuous-paged" if config.use_paged_kv_cache else "continuous",
+            "kv_cache_pool_bytes": runner.kv_cache.storage_bytes if runner.kv_cache else None,
+            "kv_cache_pool_blocks": runner.kv_cache.free_blocks if runner.kv_cache else None,
             "reference_sha256": hashlib.sha256(reference_bytes).hexdigest(),
             "gpu": torch.cuda.get_device_name(runner.device),
             "torch": torch.__version__,
