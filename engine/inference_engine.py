@@ -1,14 +1,14 @@
 """High-level interface for the initial single-request inference path."""
 
-from collections.abc import Callable, Iterator
 from collections import deque
+from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from threading import Condition, Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
 
 from engine.config import EngineConfig
-from engine.model_runner import GenerationResult, ModelRunner
+from engine.model_runner import GenerationResult, GenerationUsage, ModelRunner
 from engine.request import InferenceRequest
 from engine.scheduler import Scheduler
 
@@ -96,7 +96,7 @@ class InferenceEngine:
             for item in batch:
                 if item not in active:
                     item.request.fail()
-                    item.future.set_result(GenerationResult("", 0, 0, 0.0))
+                    item.future.set_result(GenerationResult("", 0, 0, 0.0, "cancelled"))
             if not active:
                 continue
 
@@ -162,17 +162,19 @@ class InferenceEngine:
         cancellation_event: Event | None = None,
         token_callback: Callable[[int], None] | None = None,
         input_token_callback: Callable[[int], None] | None = None,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, GenerationUsage]:
         """Yield text fragments while holding the single model execution slot."""
         # Temporary: streaming bypasses batch admission and holds the model for the entire stream.
         with self._execution_lock:
-            yield from self.model_runner.stream(
-                prompt,
-                max_new_tokens=max_new_tokens,
-                temperature=temperature,
-                cancellation_event=cancellation_event,
-                token_callback=token_callback,
-                input_token_callback=input_token_callback,
+            return (
+                yield from self.model_runner.stream(
+                    prompt,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    cancellation_event=cancellation_event,
+                    token_callback=token_callback,
+                    input_token_callback=input_token_callback,
+                )
             )
 
 

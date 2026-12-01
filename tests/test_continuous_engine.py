@@ -18,6 +18,7 @@ from engine.continuous_engine import (
     SlowStreamConsumer,
 )
 from engine.request import InferenceRequest, RequestStatus
+from engine.sampling import Sampler
 
 
 class FakeRunner:
@@ -46,7 +47,7 @@ class FakeRunner:
         self.before_decode(names)
         return torch.tensor([0 if name == "B" else name_to_token(name) for name in names])
 
-    def sample_next_token(self, logits, history, temperature):
+    def sample_next_token(self, logits, history, temperature, **sampling_options):
         return int(logits.item())
 
 
@@ -147,12 +148,14 @@ def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, mon
             a = AsgiPost("/generate", "A", max_tokens=5)
             calls.append(a)
             assert await asyncio.to_thread(start_a.wait, 5)
-            b = AsgiPost("/generate", "B", max_tokens=7, temperature=0.5)
+            b = AsgiPost(
+                "/generate", "B", max_tokens=7, temperature=0.5, top_k=9, top_p=0.9, seed=42
+            )
             calls.append(b)
             await asyncio.wait_for(submitted["B"].wait(), 5)
             release_a.set()
             assert await asyncio.to_thread(joint_decode.wait, 5)
-            c = AsgiPost("/generate/stream", "C", max_tokens=1)
+            c = AsgiPost("/generate/stream", "C", max_tokens=1, top_k=0, top_p=1.0, seed=0)
             calls.append(c)
             await asyncio.wait_for(submitted["C"].wait(), 5)
             release_joint.set()
@@ -174,8 +177,111 @@ def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, mon
         assert b_result["request_id"] == handles["B"].request.request_id
         assert b_result["text"] == "b "
         assert b_result["output_tokens"] == 2
+        assert b_result["finish_reason"] == "eos"
+        assert a_result["finish_reason"] == "length"
         assert b"event: done" in c.body
+        assert (
+            b'event: usage\ndata: {"input_tokens": 1, "output_tokens": 1, "finish_reason": "length"}'
+            in c.body
+        )
+        assert [
+            handles["B"].request.top_k,
+            handles["B"].request.top_p,
+            handles["B"].request.seed,
+        ] == [
+            9,
+            0.9,
+            42,
+        ]
+        assert [
+            handles["C"].request.top_k,
+            handles["C"].request.top_p,
+            handles["C"].request.seed,
+        ] == [
+            0,
+            1.0,
+            0,
+        ]
         assert all(handle.request.decode_state is None for handle in handles.values())
+
+    asyncio.run(scenario())
+
+
+def test_seeded_requests_sample_independently_of_batch_position(worker, monkeypatch):
+    engine, fake = worker
+    sampler = Sampler()
+    batches = []
+    fake.before_decode = batches.append
+
+    def sample(logits, history, temperature, **options):
+        return (
+            97 + sampler.sample(torch.tensor([1.0, 0.9, 0.8, 0.7]), temperature, **options).item()
+        )
+
+    monkeypatch.setattr(fake, "sample_next_token", sample)
+
+    def submit(name, *, max_tokens, top_k, top_p, seed):
+        request = InferenceRequest(
+            request_id=name,
+            prompt=name,
+            max_tokens=max_tokens,
+            temperature=0.9,
+            top_k=top_k,
+            top_p=top_p,
+            seed=seed,
+        )
+        return engine.submit(request, Event())
+
+    alone = submit("A", max_tokens=8, top_k=3, top_p=0.9, seed=0)
+    alone.result.result(timeout=5)
+    with engine._condition:
+        peer = submit("C", max_tokens=10, top_k=2, top_p=1.0, seed=7)
+        mixed = submit("A", max_tokens=8, top_k=3, top_p=0.9, seed=0)
+
+    mixed.result.result(timeout=5)
+    peer.result.result(timeout=5)
+    assert ["C", "A"] in batches
+    assert mixed.request.output_token_ids == alone.request.output_token_ids
+    assert set(mixed.request.output_token_ids) <= {97, 98, 99}
+    assert set(peer.request.output_token_ids) <= {97, 98}
+
+
+def test_eos_on_first_token_reports_usage_without_a_text_event(worker, monkeypatch):
+    engine, fake = worker
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    fake.eos_token_ids = frozenset({ord("e"), 0})
+
+    async def scenario():
+        for path in ("/generate", "/generate/stream"):
+            post = AsgiPost(path, "E", max_tokens=1)
+            await asyncio.wait_for(post.task, 5)
+            assert post.messages[0]["status"] == 200
+            if path.endswith("/stream"):
+                assert b"event: token" not in post.body
+                assert post.body.endswith(
+                    b'event: usage\ndata: {"input_tokens": 1, "output_tokens": 1, '
+                    b'"finish_reason": "eos"}\n\nevent: done\ndata: [DONE]\n\n'
+                )
+            else:
+                result = json.loads(post.body)
+                assert (result["text"], result["output_tokens"], result["finish_reason"]) == (
+                    "",
+                    1,
+                    "eos",
+                )
+
+    asyncio.run(scenario())
+
+
+def test_eos_does_not_overflow_a_full_text_buffer(worker):
+    engine, fake = worker
+
+    async def scenario():
+        handle = engine.submit(new_request("B", max_tokens=2), Event(), stream=True)
+        result = await asyncio.wait_for(asyncio.wrap_future(handle.result), 5)
+        assert result.generated_tokens == 2
+        assert result.finish_reason == "eos"
+        assert [text async for text in handle.text_fragments(fake.tokenizer)] == ["b "]
 
     asyncio.run(scenario())
 

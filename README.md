@@ -54,6 +54,10 @@ MINI_VLLM_BACKEND=continuous uvicorn api.server:app --host 127.0.0.1 --port 8000
 
 The default is `microbatch`, which preserves the HTTP benchmark reference. Use `MINI_VLLM_BACKEND=continuous-paged` to run the same shared worker with engine-managed KV blocks for Qwen2. The `continuous` backend keeps Transformers KV caches for comparison. Both continuous backends admit up to one new prompt per worker iteration, allow 64 waiting requests by default, and return HTTP 429 when the queue is full. Each stream can hold 32 unread tokens before the worker ends it with an SSE error. `timeout_seconds` covers queueing and generation once the model is loaded. [Architecture and request lifecycle](docs/architecture.md)
 
+With either continuous backend, both generation routes accept optional `top_k`, `top_p`, and `seed`. At positive temperatures, omitted filters use the model's generation defaults. Set `top_k=0` or `top_p=1` to disable the corresponding filter. A seed is an unsigned 64-bit integer that initializes the request's own random generator. With `temperature=0`, generation is greedy.
+
+Successful generations report `input_tokens`, `output_tokens`, and `finish_reason`. Streaming sends these fields in an `event: usage` record immediately before `event: done` with `data: [DONE]`. A sampled EOS counts as one output token and is omitted from the text. EOS wins if it lands on the last allowed token. Other requests that exhaust their token budget report `length`. A stream that fails reports an error event.
+
 ## Next milestones
 
 1. Add a request/sequence representation and a simple FIFO scheduler.

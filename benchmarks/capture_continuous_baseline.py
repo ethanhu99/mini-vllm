@@ -43,6 +43,7 @@ def generate(url, prompt, max_tokens):
 def stream(url, prompt, max_tokens):
     started = perf_counter()
     first_text_at = None
+    usage = None
     fragments = []
     events = []
     with post(url, prompt, max_tokens) as response:
@@ -56,9 +57,17 @@ def stream(url, prompt, max_tokens):
                     if first_text_at is None:
                         first_text_at = perf_counter()
                     fragments.append(text)
-    if first_text_at is None or events[0] != "request" or events[-1] != "done" or "error" in events:
+            elif line.startswith("data: ") and events[-1] == "usage":
+                usage = json.loads(line.removeprefix("data: "))
+    if (
+        first_text_at is None
+        or events[0] != "request"
+        or events[-1] != "done"
+        or "error" in events
+        or usage is None
+    ):
         raise RuntimeError(f"incomplete SSE response: {events}")
-    return started, first_text_at, "".join(fragments)
+    return started, first_text_at, "".join(fragments), usage
 
 
 def simultaneous(url, clients, fixtures, max_tokens):
@@ -82,7 +91,9 @@ def simultaneous(url, clients, fixtures, max_tokens):
         "request_latency_ms": {
             name: round(response["latency_ms"], 3) for name, response in responses.items()
         },
-        "output_tokens_per_second": round(len(fixtures) * max_tokens / elapsed, 3),
+        "output_tokens_per_second": round(
+            sum(response["output_tokens"] for response in responses.values()) / elapsed, 3
+        ),
     }
 
 
@@ -98,19 +109,26 @@ def staggered(url, clients, fixtures, max_tokens, long_reference):
     job = clients.submit(long_request)
     barrier.wait()
     sleep(LATE_DELAY_SECONDS)
-    late_started, first_text_at, text = stream(
+    late_started, first_text_at, text, late_usage = stream(
         url + "/stream", fixtures["short"]["prompt"], max_tokens
     )
     long_started, long_done, response = job.result()
     if text != fixtures["short"]["sequential"]["text"] or response["text"] != long_reference.text:
         raise RuntimeError("staggered response differed from its reference")
-    if response["output_tokens"] != long_reference.generated_tokens or late_started >= long_done:
+    if (
+        late_usage["output_tokens"] != max_tokens
+        or response["output_tokens"] != long_reference.generated_tokens
+        or response["finish_reason"] != long_reference.finish_reason
+        or late_started >= long_done
+    ):
         raise RuntimeError("long request did not have the expected token count and overlap")
     return {
         "late_arrival_ms": round((late_started - long_started) * 1_000, 3),
         "late_first_text_ms": round((first_text_at - late_started) * 1_000, 3),
         "long_request_ms": round((long_done - long_started) * 1_000, 3),
         "late_text_before_long_response": first_text_at < long_done,
+        "late_usage": late_usage,
+        "long_finish_reason": response["finish_reason"],
     }
 
 

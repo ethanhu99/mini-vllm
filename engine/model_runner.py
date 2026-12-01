@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from inspect import signature
 from threading import Event, Thread
@@ -19,14 +19,13 @@ from transformers import (
     StoppingCriteria,
     StoppingCriteriaList,
     TextIteratorStreamer,
-    TopKLogitsWarper,
-    TopPLogitsWarper,
 )
 from transformers.cache_utils import Cache, DynamicCache
 
 from cache.kv_cache import KVCache
 from engine.config import EngineConfig
 from engine.qwen_cache import QwenPagedCache
+from engine.request import FinishReason
 from engine.sampling import Sampler
 
 
@@ -38,12 +37,26 @@ class GenerationResult:
     prompt_tokens: int
     generated_tokens: int
     generation_time_seconds: float
+    finish_reason: FinishReason = "length"
 
     @property
     def tokens_per_second(self) -> float:
         if self.generation_time_seconds <= 0:
             return 0.0
         return self.generated_tokens / self.generation_time_seconds
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationUsage:
+    prompt_tokens: int
+    generated_tokens: int
+    finish_reason: FinishReason
+
+
+def _text_token_count(token_ids: list[int], eos_token_ids: frozenset[int]) -> int:
+    return next(
+        (index for index, token in enumerate(token_ids) if token in eos_token_ids), len(token_ids)
+    )
 
 
 @dataclass(slots=True)
@@ -73,17 +86,31 @@ class _CancellationStoppingCriteria(StoppingCriteria):
 
 # Baseline only: streaming will consume the shared worker's per-request token events.
 class _CountingTextIteratorStreamer(TextIteratorStreamer):
-    def __init__(self, tokenizer, token_callback: Callable[[int], None] | None) -> None:
+    def __init__(
+        self, tokenizer, token_callback: Callable[[int], None] | None, eos_token_ids: frozenset[int]
+    ) -> None:
         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
         self._first_put = True
         self._token_callback = token_callback
+        self._eos_token_ids = eos_token_ids
+        self.generated_tokens = 0
+        self.saw_eos = False
 
-    def put(self, value) -> None:
+    def put(self, value: torch.Tensor) -> None:
         if self._first_put:
             self._first_put = False
-        elif self._token_callback is not None:
-            self._token_callback(int(value.numel()))
-        super().put(value)
+            super().put(value)
+            return
+        if self.saw_eos:
+            return
+        text_count = _text_token_count(value.reshape(-1).tolist(), self._eos_token_ids)
+        self.saw_eos = text_count < value.numel()
+        token_count = text_count + int(self.saw_eos)
+        self.generated_tokens += token_count
+        if self._token_callback is not None:
+            self._token_callback(token_count)
+        if text_count:
+            super().put(value[..., :text_count])
 
 
 class ModelRunner:
@@ -336,9 +363,16 @@ class ModelRunner:
 
     @torch.inference_mode()
     def sample_next_token(
-        self, logits: torch.Tensor, history_ids: list[int], temperature: float
+        self,
+        logits: torch.Tensor,
+        history_ids: list[int],
+        temperature: float,
+        *,
+        top_k: int | None = None,
+        top_p: float | None = None,
+        generator: torch.Generator | None = None,
     ) -> int:
-        """Apply the model's current generation defaults to one request's logits."""
+        """Apply repetition penalty and sample with request overrides or model defaults."""
         config = self.model.generation_config
         scores = logits.float().unsqueeze(0)
         penalty = config.repetition_penalty
@@ -346,15 +380,17 @@ class ModelRunner:
             history = torch.tensor([history_ids], dtype=torch.long, device=self.device)
             scores = RepetitionPenaltyLogitsProcessor(penalty)(history, scores)
 
-        # Apply the model's sampling filters in the same order as generate().
-        if temperature > 0:
-            scores = scores / temperature
-            if config.top_k:
-                scores = TopKLogitsWarper(config.top_k)(None, scores)
-            if config.top_p is not None and config.top_p < 1.0:
-                scores = TopPLogitsWarper(config.top_p)(None, scores)
-            temperature = 1.0
-        return int(self._sampler.sample(scores, temperature).item())
+        if temperature == 0:
+            return int(self._sampler.sample(scores).item())
+        return int(
+            self._sampler.sample(
+                scores,
+                temperature,
+                top_k=config.top_k if top_k is None else top_k,
+                top_p=config.top_p if top_p is None else top_p,
+                generator=generator,
+            ).item()
+        )
 
     # Parity reference: run the step primitives outside the serving worker.
     @torch.inference_mode()
@@ -419,7 +455,7 @@ class ModelRunner:
         if prompt_tokens + max_new_tokens > self.config.max_model_len:
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
         if cancellation_event is not None and cancellation_event.is_set():
-            return GenerationResult("", prompt_tokens, 0, 0.0)
+            return GenerationResult("", prompt_tokens, 0, 0.0, "cancelled")
         generation_kwargs: dict[str, object] = {
             "max_new_tokens": max_new_tokens,
             "do_sample": temperature > 0,
@@ -439,15 +475,13 @@ class ModelRunner:
         self._synchronize()
         generation_time = perf_counter() - generation_start
 
-        generated_ids = output_ids[0, prompt_tokens:]
-        generated_tokens = generated_ids.shape[-1]
-        text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
-        return GenerationResult(
-            text=text,
-            prompt_tokens=prompt_tokens,
-            generated_tokens=generated_tokens,
-            generation_time_seconds=generation_time,
+        generated_ids = output_ids[0, prompt_tokens:].tolist()
+        cancelled = (
+            len(generated_ids) < max_new_tokens
+            and cancellation_event is not None
+            and cancellation_event.is_set()
         )
+        return self._generation_result(generated_ids, prompt_tokens, generation_time, cancelled)
 
     # Benchmark reference: this fixed batch runs to completion inside one model.generate() call.
     def generate_batch(
@@ -493,22 +527,25 @@ class ModelRunner:
         self._synchronize()
         elapsed = perf_counter() - started
         padded_length = inputs["input_ids"].shape[-1]
-        results = []
-        for index, prompt_length in enumerate(prompt_lengths):
-            generated_ids = outputs[index, padded_length:]
-            count = int(generated_ids.numel())
-            if self.tokenizer.eos_token_id is not None:
-                eos_positions = (generated_ids == self.tokenizer.eos_token_id).nonzero()
-                if eos_positions.numel():
-                    count = int(eos_positions[0, 0]) + 1
-                    generated_ids = generated_ids[:count]
-            results.append(GenerationResult(
-                text=self.tokenizer.decode(generated_ids, skip_special_tokens=True),
-                prompt_tokens=int(prompt_length),
-                generated_tokens=count,
-                generation_time_seconds=elapsed,
-            ))
-        return results
+        return [
+            self._generation_result(generated_ids, prompt_length, elapsed)
+            for generated_ids, prompt_length in zip(
+                outputs[:, padded_length:].tolist(), prompt_lengths, strict=True
+            )
+        ]
+
+    def _generation_result(
+        self, token_ids: list[int], prompt_tokens: int, elapsed: float, cancelled: bool = False
+    ) -> GenerationResult:
+        text_count = _text_token_count(token_ids, self.eos_token_ids)
+        saw_eos = text_count < len(token_ids)
+        return GenerationResult(
+            text=self.tokenizer.decode(token_ids[:text_count], skip_special_tokens=True),
+            prompt_tokens=prompt_tokens,
+            generated_tokens=text_count + int(saw_eos),
+            generation_time_seconds=elapsed,
+            finish_reason="eos" if saw_eos else "cancelled" if cancelled else "length",
+        )
 
     # Baseline only: a dedicated Transformers generation thread drives this stream.
     # The shared worker will publish tokens for both JSON and streaming requests.
@@ -521,7 +558,7 @@ class ModelRunner:
         cancellation_event: Event | None = None,
         token_callback: Callable[[int], None] | None = None,
         input_token_callback: Callable[[int], None] | None = None,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, GenerationUsage]:
         """Stream decoded text fragments from one Transformers generation call."""
         if not prompt.strip():
             raise ValueError("prompt must contain at least one non-whitespace character")
@@ -537,8 +574,8 @@ class ModelRunner:
         if prompt_tokens + max_new_tokens > self.config.max_model_len:
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
         if cancellation_event is not None and cancellation_event.is_set():
-            return
-        streamer = _CountingTextIteratorStreamer(self.tokenizer, token_callback)
+            return GenerationUsage(prompt_tokens, 0, "cancelled")
+        streamer = _CountingTextIteratorStreamer(self.tokenizer, token_callback, self.eos_token_ids)
         generation_kwargs: dict[str, object] = {
             **inputs,
             "max_new_tokens": max_new_tokens,
@@ -575,6 +612,16 @@ class ModelRunner:
             worker.join()
         if errors:
             raise RuntimeError("streaming generation failed") from errors[0]
+        cancelled = (
+            streamer.generated_tokens < max_new_tokens
+            and cancellation_event is not None
+            and cancellation_event.is_set()
+        )
+        return GenerationUsage(
+            prompt_tokens,
+            streamer.generated_tokens,
+            "eos" if streamer.saw_eos else "cancelled" if cancelled else "length",
+        )
 
     def _synchronize(self) -> None:
         if self.device.type == "cuda":

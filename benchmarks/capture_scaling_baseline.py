@@ -57,6 +57,7 @@ def read_stream(url, prompt, max_tokens, submitted, published):
     started = monotonic()
     request_id = None
     first_text = None
+    usage = None
     try:
         with post(url, prompt, max_tokens) as response:
             event = None
@@ -70,6 +71,8 @@ def read_stream(url, prompt, max_tokens, submitted, published):
                         request_id = json.loads(data)["request_id"]
                     elif event == "token" and first_text is None and json.loads(data)["text"]:
                         first_text = monotonic()
+                    elif event == "usage":
+                        usage = json.loads(data)
                     elif event == "error":
                         raise RuntimeError(json.loads(data)["detail"])
                     elif event == "done" and data == "[DONE]":
@@ -80,15 +83,23 @@ def read_stream(url, prompt, max_tokens, submitted, published):
         enqueued_at, handle = submitted.pop(request_id)
         times = published.pop(request_id)
         result = handle.result.result()
-        if len(times) != result.generated_tokens or handle.first_token_at is None:
+        expected_usage = {
+            "input_tokens": result.prompt_tokens,
+            "output_tokens": result.generated_tokens,
+            "finish_reason": result.finish_reason,
+        }
+        if (
+            usage != expected_usage
+            or len(times) != result.generated_tokens
+            or handle.first_token_at is None
+        ):
             raise RuntimeError("token trace and generation result disagree")
     except (URLError, OSError, RuntimeError) as exc:
         return {"started_at": started, "error": str(exc)}
 
     return {
         "started_at": started,
-        "input_tokens": result.prompt_tokens,
-        "output_tokens": result.generated_tokens,
+        **expected_usage,
         "output_token_ids_sha256": hashlib.sha256(
             json.dumps(handle.request.output_token_ids).encode()
         ).hexdigest(),

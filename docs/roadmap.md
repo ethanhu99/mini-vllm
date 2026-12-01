@@ -119,6 +119,10 @@ The initial FP16 Qwen sizing target on the RTX 4080 is 448 MiB for 1,024 blocks.
 2. Apply the configured EOS IDs and token budget immediately after sampling. Define how EOS is counted in output usage and keep it out of emitted text. Use one finish reason and one token accounting policy across JSON, SSE, and benchmarks.
 3. Test greedy parity, fixed-seed sampling, filter boundaries, invalid inputs, and mixed sampling settings in one active batch. Verify clients that submit no new options retain the established defaults.
 
+Step 1 is implemented on both continuous backends. JSON and SSE requests can override top-k and top-p and seed their own random generator. Temperature zero stays greedy, and omitted filters inherit the model's generation defaults. [Sampler](../engine/sampling.py) · [Request schema](../api/schemas.py)
+
+Step 2 counts sampled EOS toward the output budget, omits it from text, and gives it precedence when it lands at the token limit. JSON, the SSE usage event, and the scaling benchmark report the same counts and finish reason. [API contract](../README.md#continuous-batching-in-development) · [Benchmark capture](../benchmarks/capture_scaling_baseline.py)
+
 **Done when** requests with different output budgets and sampling options can decode together, and early completion returns their slots and blocks.
 
 ## 6. Profile and optimize

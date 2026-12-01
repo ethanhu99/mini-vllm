@@ -25,13 +25,18 @@ from engine.continuous_engine import (
     SlowStreamConsumer,
 )
 from engine.inference_engine import InferenceEngine
-from engine.model_runner import GenerationResult
+from engine.model_runner import GenerationResult, GenerationUsage
 from engine.request import InferenceRequest
 from monitoring.metrics import Metrics
 
 router = APIRouter()
 _engine_lock = Lock()
 logger = logging.getLogger(__name__)
+_BACKENDS = {
+    "microbatch": InferenceEngine,
+    "continuous": ContinuousInferenceEngine,
+    "continuous-paged": ContinuousInferenceEngine,
+}
 
 
 async def _run_in_thread(func, *args, **kwargs):
@@ -49,13 +54,8 @@ def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
             raise RuntimeError("application is shutting down")
         if app.state.engine is None:
             backend = getenv("MINI_VLLM_BACKEND", "microbatch")
-            implementations = {
-                "microbatch": InferenceEngine,
-                "continuous": ContinuousInferenceEngine,
-                "continuous-paged": ContinuousInferenceEngine,
-            }
             config = EngineConfig(use_paged_kv_cache=backend == "continuous-paged")
-            app.state.engine = implementations[backend](config)
+            app.state.engine = _BACKENDS[backend](config)
         return app.state.engine
 
 
@@ -79,6 +79,35 @@ def _record_failure(app, started: float) -> None:
     _get_metrics(app).record(perf_counter() - started, failed=True)
 
 
+def _stream_usage(app, started: float, usage: GenerationUsage) -> str:
+    _get_metrics(app).record(
+        perf_counter() - started,
+        input_tokens=usage.prompt_tokens,
+        output_tokens=usage.generated_tokens,
+    )
+    data = {
+        "input_tokens": usage.prompt_tokens,
+        "output_tokens": usage.generated_tokens,
+        "finish_reason": usage.finish_reason,
+    }
+    return f"event: usage\ndata: {json.dumps(data)}\n\n"
+
+
+def _validate_sampling_backend(app, payload: GenerateRequest) -> None:
+    if payload.top_k is None and payload.top_p is None and payload.seed is None:
+        return
+    engine = app.state.engine
+    if engine is None:
+        backend = _BACKENDS.get(getenv("MINI_VLLM_BACKEND", "microbatch"))
+        continuous = backend is ContinuousInferenceEngine
+    else:
+        continuous = isinstance(engine, ContinuousInferenceEngine)
+    if not continuous:
+        raise HTTPException(
+            status_code=400, detail="top_k, top_p, and seed require a continuous backend"
+        )
+
+
 def _submit_continuous(
     engine: ContinuousInferenceEngine,
     payload: GenerateRequest,
@@ -94,6 +123,9 @@ def _submit_continuous(
         max_tokens=payload.max_tokens,
         temperature=payload.temperature,
         deadline=None if timeout is None else monotonic() + timeout,
+        top_k=payload.top_k,
+        top_p=payload.top_p,
+        seed=payload.seed,
     )
     return engine.submit(request, cancellation, stream=stream)
 
@@ -148,6 +180,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
             status_code=400,
             detail="prompt must contain at least one non-whitespace character",
         )
+    _validate_sampling_backend(request.app, payload)
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
@@ -203,6 +236,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
         text=result.text,
         input_tokens=result.prompt_tokens,
         output_tokens=result.generated_tokens,
+        finish_reason=result.finish_reason,
         latency_ms=latency * 1000,
         tokens_per_second=result.tokens_per_second,
     )
@@ -218,6 +252,7 @@ async def generate_stream(
             status_code=400,
             detail="prompt must contain at least one non-whitespace character",
         )
+    _validate_sampling_backend(request.app, payload)
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
@@ -229,7 +264,9 @@ async def generate_stream(
     cancellation_event = Event()
     if isinstance(engine, ContinuousInferenceEngine):
         try:
-            handle = _submit_continuous(engine, payload, request_id, cancellation_event, stream=True)
+            handle = _submit_continuous(
+                engine, payload, request_id, cancellation_event, stream=True
+            )
         except GenerationQueueFull as exc:
             _record_failure(request.app, started)
             raise HTTPException(status_code=429, detail=str(exc)) from exc
@@ -238,40 +275,24 @@ async def generate_stream(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _continuous_stream(engine, handle, request, started)
 
-    # Baseline only: callbacks and thread-pool iteration adapt the Transformers streamer to SSE.
-    generated_token_count = [0]
-    input_token_count = [0]
-
-    def count_generated_tokens(count: int) -> None:
-        generated_token_count[0] += count
-
-    def count_input_tokens(count: int) -> None:
-        input_token_count[0] = count
-
-    iterator = iter(
-        engine.stream(
-            payload.prompt,
-            max_new_tokens=payload.max_tokens,
-            temperature=payload.temperature,
-            cancellation_event=cancellation_event,
-            token_callback=count_generated_tokens,
-            input_token_callback=count_input_tokens,
-        )
+    # Baseline uses thread-pool iteration to adapt the Transformers streamer to SSE.
+    iterator = engine.stream(
+        payload.prompt,
+        max_new_tokens=payload.max_tokens,
+        temperature=payload.temperature,
+        cancellation_event=cancellation_event,
     )
-    sentinel = object()
 
-    def next_fragment():
+    def next_fragment() -> str | GenerationUsage:
         try:
             return next(iterator)
-        except StopIteration:
-            return sentinel
+        except StopIteration as exc:
+            return exc.value
 
     async def events():
         loop = asyncio.get_running_loop()
         deadline = (
-            loop.time() + payload.timeout_seconds
-            if payload.timeout_seconds is not None
-            else None
+            loop.time() + payload.timeout_seconds if payload.timeout_seconds is not None else None
         )
         yield f"event: request\ndata: {json.dumps({'request_id': request_id})}\n\n"
         try:
@@ -284,9 +305,11 @@ async def generate_stream(
                     if remaining <= 0:
                         raise TimeoutError
                     fragment = await asyncio.wait_for(next_call, timeout=remaining)
-                if fragment is sentinel:
+                if isinstance(fragment, GenerationUsage):
+                    usage = fragment
                     break
-                yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
+                if fragment:
+                    yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
         except TimeoutError:
             cancellation_event.set()
             _record_failure(request.app, started)
@@ -305,11 +328,7 @@ async def generate_stream(
             yield 'event: error\ndata: {"detail":"inference failed"}\n\n'
             return
 
-        _get_metrics(request.app).record(
-            perf_counter() - started,
-            input_tokens=input_token_count[0],
-            output_tokens=generated_token_count[0],
-        )
+        yield _stream_usage(request.app, started, usage)
         yield "event: done\ndata: [DONE]\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
@@ -360,10 +379,12 @@ def _continuous_stream(
                     break
                 yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
             result = handle.result.result()
-            _get_metrics(request.app).record(
-                perf_counter() - started,
-                input_tokens=result.prompt_tokens,
-                output_tokens=result.generated_tokens,
+            yield _stream_usage(
+                request.app,
+                started,
+                GenerationUsage(
+                    result.prompt_tokens, result.generated_tokens, result.finish_reason
+                ),
             )
             yield "event: done\ndata: [DONE]\n\n"
         except asyncio.CancelledError:

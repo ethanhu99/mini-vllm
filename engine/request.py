@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from engine.model_runner import DecodeState, PagedDecodeState
+
+
+FinishReason = Literal["eos", "length", "cancelled"]
 
 
 class RequestStatus(Enum):
@@ -30,6 +33,9 @@ class InferenceRequest:
     # An admitted request is in prefill until its decode state is available.
     decode_state: DecodeState | PagedDecodeState | None = None
     finish_reason: str | None = None
+    top_k: int | None = None
+    top_p: float | None = None
+    seed: int | None = None
 
     def start(self) -> None:
         if self.status is not RequestStatus.WAITING:

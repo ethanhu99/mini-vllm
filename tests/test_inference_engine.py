@@ -3,9 +3,12 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from fastapi.testclient import TestClient
+from starlette.datastructures import State
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 import engine.model_runner as model_runner_module
+from api.server import app
 from engine.config import EngineConfig
 from engine.inference_engine import InferenceEngine
 
@@ -17,19 +20,22 @@ class FakeBatch(dict):
 
 class FakeTokenizer:
     eos_token_id = 0
+    pad_token_id = 0
+    padding_side = "right"
 
-    def __call__(self, prompt, return_tensors):
-        assert prompt == "test prompt"
+    def __call__(self, prompt, return_tensors, padding=False):
+        prompts = prompt if padding else [prompt]
+        assert all(text == "test prompt" for text in prompts)
         assert return_tensors == "pt"
         return FakeBatch(
-            input_ids=torch.tensor([[1, 2, 3]]),
-            attention_mask=torch.tensor([[1, 1, 1]]),
+            input_ids=torch.tensor([[1, 2, 3]] * len(prompts)),
+            attention_mask=torch.tensor([[1, 1, 1]] * len(prompts)),
         )
 
     def decode(self, token_ids, skip_special_tokens):
-        assert token_ids.tolist() == [4, 5]
+        assert all(token not in (0, 5) for token in token_ids)
         assert skip_special_tokens is True
-        return "synthetic completion"
+        return "synthetic completion" if len(token_ids) else ""
 
 
 class FakeModel(torch.nn.Module):
@@ -41,6 +47,11 @@ class FakeModel(torch.nn.Module):
     def generate(self, input_ids, **kwargs):
         self.generation_args = kwargs
         new_tokens = torch.tensor([[4, 5]], device=input_ids.device)
+        if streamer := kwargs.get("streamer"):
+            streamer.put(input_ids.cpu())
+            for token in new_tokens[0].cpu():
+                streamer.put(token.unsqueeze(0))
+            streamer.end()
         return torch.cat((input_ids, new_tokens), dim=-1)
 
     def forward(
@@ -97,6 +108,38 @@ def fake_backend(monkeypatch):
 
 def build_engine():
     return InferenceEngine(EngineConfig(model_name="tiny-local-test", device="cpu"))
+
+
+def test_fixed_batch_counts_alternate_eos_but_ignores_padding(fake_backend, monkeypatch):
+    model, _ = fake_backend
+    runner = build_engine().model_runner
+
+    def generate(input_ids, **kwargs):
+        generated = torch.tensor([[4, 5, 0, 0], [4, 6, 7, 8]])
+        return torch.cat((input_ids, generated), dim=-1)
+
+    monkeypatch.setattr(model, "generate", generate)
+    results = runner.generate_batch(["test prompt"] * 2, max_new_tokens=4, temperature=0.0)
+    assert [(result.generated_tokens, result.finish_reason) for result in results] == [
+        (2, "eos"),
+        (4, "length"),
+    ]
+    assert all(result.text == "synthetic completion" for result in results)
+
+
+def test_microbatch_json_and_sse_report_same_eos_usage(fake_backend, monkeypatch):
+    monkeypatch.setattr(app, "state", State({"engine": build_engine()}))
+    client = TestClient(app)
+    payload = {"prompt": "test prompt", "max_tokens": 2}
+    json_result = client.post("/generate", json=payload).json()
+    assert (json_result["output_tokens"], json_result["finish_reason"]) == (2, "eos")
+    sse = client.post("/generate/stream", json=payload)
+    assert sse.status_code == 200
+    assert 'event: token\ndata: {"text": "synthetic completion"}' in sse.text
+    assert sse.text.endswith(
+        'event: usage\ndata: {"input_tokens": 3, "output_tokens": 2, "finish_reason": "eos"}\n\n'
+        "event: done\ndata: [DONE]\n\n"
+    )
 
 
 def test_engine_loads_backend_and_generates_completion(fake_backend):

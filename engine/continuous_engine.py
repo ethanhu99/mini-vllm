@@ -10,6 +10,7 @@ from concurrent.futures import Future
 from contextlib import suppress
 from math import isfinite
 from queue import Empty, Full, Queue
+from secrets import randbits
 from threading import Condition, Event, Thread
 from time import monotonic
 
@@ -18,7 +19,8 @@ from transformers import TextStreamer
 
 from engine.config import EngineConfig
 from engine.model_runner import GenerationResult, ModelRunner
-from engine.request import InferenceRequest, RequestStatus
+from engine.request import FinishReason, InferenceRequest, RequestStatus
+from engine.sampling import MAX_SEED
 from engine.scheduler import Scheduler
 
 logger = logging.getLogger(__name__)
@@ -48,6 +50,7 @@ class GenerationHandle:
         cancellation: Event,
         *,
         stream_buffer_tokens: int | None,
+        eos_token_ids: frozenset[int],
     ) -> None:
         self.request = request
         self.cancellation = cancellation
@@ -56,6 +59,8 @@ class GenerationHandle:
         self.started_at = 0.0
         self.first_token_at: float | None = None
         self.waited_for_cache = False
+        self.generator: torch.Generator | None = None
+        self.eos_token_ids = eos_token_ids
         self._tokens: Queue[int] | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._wake: asyncio.Event | None = None
@@ -65,7 +70,8 @@ class GenerationHandle:
             self._wake = asyncio.Event()
 
     def publish(self, token_id: int) -> None:
-        if self._tokens is not None:
+        # Benchmark hooks observe every sampled token. The text queue omits EOS.
+        if self._tokens is not None and token_id not in self.eos_token_ids:
             self._tokens.put_nowait(token_id)
             self.notify()
 
@@ -124,6 +130,16 @@ class ContinuousInferenceEngine:
             raise ValueError("prompt must contain at least one non-whitespace character")
         if request.max_tokens < 1 or not isfinite(request.temperature) or request.temperature < 0:
             raise ValueError("invalid generation parameters")
+        if request.top_k is not None and (type(request.top_k) is not int or request.top_k < 0):
+            raise ValueError("top_k must be a nonnegative integer")
+        if request.top_p is not None and (
+            isinstance(request.top_p, bool) or not 0 < request.top_p <= 1
+        ):
+            raise ValueError("top_p must be greater than 0 and at most 1")
+        if request.seed is not None and (
+            type(request.seed) is not int or not 0 <= request.seed <= MAX_SEED
+        ):
+            raise ValueError("seed must be an unsigned 64-bit integer")
         with self._condition:
             if self._closing.is_set():
                 raise RuntimeError("continuous worker is closed")
@@ -137,6 +153,7 @@ class ContinuousInferenceEngine:
                 request,
                 cancellation,
                 stream_buffer_tokens=self.config.stream_buffer_tokens if stream else None,
+                eos_token_ids=self.model_runner.eos_token_ids,
             )
             self._jobs[request.request_id] = handle
             self._pending.append(handle)
@@ -284,34 +301,45 @@ class ContinuousInferenceEngine:
             return
         request = handle.request
         try:
+            if request.temperature > 0 and handle.generator is None:
+                seed = randbits(64) if request.seed is None else request.seed
+                handle.generator = torch.Generator(device=logits.device).manual_seed(seed)
             token = self.model_runner.sample_next_token(
-                logits, request.prompt_token_ids + request.output_token_ids, request.temperature
+                logits,
+                request.prompt_token_ids + request.output_token_ids,
+                request.temperature,
+                top_k=request.top_k,
+                top_p=request.top_p,
+                generator=handle.generator,
             )
             if self._cancel_if_needed(handle):
                 return
             if handle.first_token_at is None:
                 handle.first_token_at = monotonic()
             request.output_token_ids.append(token)
-            handle.publish(token)
-            if token in self.model_runner.eos_token_ids:
-                self._complete(handle, "eos")
+            reason: FinishReason | None = None
+            if token in handle.eos_token_ids:
+                reason = "eos"
             elif len(request.output_token_ids) == request.max_tokens:
-                self._complete(handle, "length")
+                reason = "length"
+            handle.publish(token)
+            if reason is not None:
+                self._complete(handle, reason)
         except Full:
             self._retire(handle, "slow_consumer", SlowStreamConsumer("stream consumer is too slow"))
         except Exception:
             logger.exception("Token handling failed for request %s", request.request_id)
             self._retire(handle, "error", RuntimeError("token handling failed"))
 
-    def _complete(self, handle: GenerationHandle, reason: str) -> None:
+    def _complete(self, handle: GenerationHandle, reason: FinishReason) -> None:
         request = handle.request
+        text_ids = request.output_token_ids[:-1] if reason == "eos" else request.output_token_ids
         result = GenerationResult(
-            text=self.model_runner.tokenizer.decode(
-                request.output_token_ids, skip_special_tokens=True
-            ),
+            text=self.model_runner.tokenizer.decode(text_ids, skip_special_tokens=True),
             prompt_tokens=len(request.prompt_token_ids),
             generated_tokens=len(request.output_token_ids),
             generation_time_seconds=monotonic() - handle.started_at,
+            finish_reason=reason,
         )
         self._retire(handle, reason, result)
 
@@ -324,6 +352,7 @@ class ContinuousInferenceEngine:
             # GPU reads and writes run on the worker's one stream, including after reuse.
             self.kv_cache.release(request.request_id)
         request.decode_state = None
+        handle.generator = None
         request.finish_reason = reason
         if isinstance(outcome, Exception):
             if active is None:
