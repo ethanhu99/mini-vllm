@@ -127,6 +127,10 @@ The initial FP16 Qwen sizing target on the RTX 4080 is 448 MiB for 1,024 blocks.
 2. Compare the dense attention reference with a supported PyTorch SDPA backend or FlashAttention where the model and environment permit it. Verify what actually ran and repeat the parity tests. If dense KV gathering dominates enough to justify the work, prototype block-table-aware attention in Triton or CUDA against the same correctness fixtures. Keep custom kernels and C++ as extensions.
 3. Evaluate INT8 and INT4 weight quantization on the same prompts where the chosen backend supports the pinned runtime and model. Measure peak memory, load time, generation speed, and output quality on fixed tasks. Keep FP16 available for comparisons and record any backend limitations encountered.
 
+The first paged-decode profile in step 1 replayed eight FP16 Qwen requests on the RTX 4080. Caching the physical slot indices at reservation reduced CUDA stream synchronizations from 451 to 3 per batch step. Median decode time across seven timed rounds fell from 70.9 to 31.1 ms at 32 prompt tokens and from 85.4 to 34.9 ms at 1,792 prompt tokens. The trace showed PyTorch SDPA using its FlashAttention kernel for these equal-length batches. The next optimization is to batch the per-layer history gathers and verify mixed-length token parity. [Slot indexing](../cache/kv_cache.py)
+
+Compared with the previous loopback capture, the optimized paged backend raised throughput from 68.1 to 162.5 tokens/s for eight 32-token prompts and from 59.2 to 98.3 tokens/s for eight 1,792-token prompts. At 12 requests/s, p95 time to first token fell from 7.80 to 2.14 seconds. All 276 timed requests matched the dense reference token IDs and returned all cache blocks at the end of each round.
+
 **Done when** at least one optimization has a controlled before-and-after result and the report explains which workload benefited and what changed in latency or memory.
 
 ## 7. Benchmark and monitor

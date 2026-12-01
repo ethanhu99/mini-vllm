@@ -37,9 +37,10 @@ class KVCache:
             (num_layers, num_blocks, block_size, num_kv_heads, head_dim),
             dtype=dtype,
             device=device,
-        )
+        ).flatten(1, 2)
         self._values = torch.empty_like(self._keys)
         self._pending: dict[str, dict[int, int]] = {}
+        self._slots: dict[str, torch.Tensor] = {}
 
     @classmethod
     def from_model_config(
@@ -93,8 +94,20 @@ class KVCache:
         return self._blocks.live_tokens
 
     def reserve(self, request_id: str, token_budget: int) -> None:
-        self._blocks.allocate(request_id, token_budget)
-        self._pending[request_id] = {}
+        blocks = self._blocks.allocate(request_id, token_budget)
+        block_size = self._blocks.block_size
+        try:
+            # The block table is fixed for this reservation, so every layer can reuse these slots.
+            slots = [
+                block * block_size + offset for block in blocks for offset in range(block_size)
+            ]
+            self._slots[request_id] = torch.tensor(
+                slots, dtype=torch.long, device=self._keys.device
+            )
+            self._pending[request_id] = {}
+        except (MemoryError, RuntimeError):
+            self.release(request_id)
+            raise
 
     @torch.no_grad()
     def append_layer(
@@ -118,9 +131,9 @@ class KVCache:
 
         start = self._blocks.num_tokens(request_id)
         end = self._blocks.append_end(request_id, token_count)
-        blocks, offsets = self._indices(request_id, start, end)
-        self._keys[layer, blocks, offsets] = keys
-        self._values[layer, blocks, offsets] = values
+        slots = self._slot_indices(request_id, start, end)
+        self._keys[layer].index_copy_(0, slots, keys)
+        self._values[layer].index_copy_(0, slots, values)
         pending[layer] = token_count
 
     def commit(self, request_id: str) -> None:
@@ -134,22 +147,17 @@ class KVCache:
         """Return dense copies of valid K/V for the layer, including its staged append."""
         self._check_layer(layer)
         end = self._blocks.num_tokens(request_id) + self._pending[request_id].get(layer, 0)
-        blocks, offsets = self._indices(request_id, 0, end)
-        return self._keys[layer, blocks, offsets], self._values[layer, blocks, offsets]
+        slots = self._slot_indices(request_id, 0, end)
+        return self._keys[layer].index_select(0, slots), self._values[layer].index_select(0, slots)
 
     def release(self, request_id: str) -> None:
         self._pending.pop(request_id, None)
+        self._slots.pop(request_id, None)
         self._blocks.release(request_id)
 
     def _check_layer(self, layer: int) -> None:
         if not 0 <= layer < self._keys.shape[0]:
             raise IndexError("KV cache layer out of range")
 
-    def _indices(self, request_id: str, start: int, end: int) -> tuple[torch.Tensor, torch.Tensor]:
-        block_size = self._blocks.block_size
-        first_block, first_offset = divmod(start, block_size)
-        end_block = (end + block_size - 1) // block_size
-        physical_ids = self._blocks.table.get_blocks(request_id)[first_block:end_block]
-        table = torch.tensor(physical_ids, dtype=torch.long, device=self._keys.device)
-        positions = torch.arange(first_offset, first_offset + end - start, device=table.device)
-        return table[positions // block_size], positions % block_size
+    def _slot_indices(self, request_id: str, start: int, end: int) -> torch.Tensor:
+        return self._slots[request_id][start:end]
