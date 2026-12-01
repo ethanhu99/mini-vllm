@@ -9,6 +9,8 @@ from threading import Event, Thread
 from time import perf_counter
 
 import torch
+from torch.nn.functional import pad
+from torch.profiler import record_function
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
@@ -17,7 +19,7 @@ from transformers import (
     StoppingCriteriaList,
     TextIteratorStreamer,
 )
-from transformers.cache_utils import Cache
+from transformers.cache_utils import Cache, DynamicCache
 
 from engine.config import EngineConfig
 
@@ -42,10 +44,12 @@ class GenerationResult:
 class DecodeState:
     """Transformers cache and next input position for one unpadded request."""
 
+    # Temporary: the GPU KV pool will store this history in blocks tracked per request.
     cache: Cache | tuple[tuple[torch.Tensor, ...], ...]
     num_cached_tokens: int
 
 
+# Baseline only: the shared worker will check cancellation between decode steps.
 class _CancellationStoppingCriteria(StoppingCriteria):
     def __init__(self, cancellation_event: Event) -> None:
         self.cancellation_event = cancellation_event
@@ -54,6 +58,7 @@ class _CancellationStoppingCriteria(StoppingCriteria):
         return self.cancellation_event.is_set()
 
 
+# Baseline only: streaming will consume the shared worker's per-request token events.
 class _CountingTextIteratorStreamer(TextIteratorStreamer):
     def __init__(self, tokenizer, token_callback: Callable[[int], None] | None) -> None:
         super().__init__(tokenizer, skip_prompt=True, skip_special_tokens=True)
@@ -69,7 +74,7 @@ class _CountingTextIteratorStreamer(TextIteratorStreamer):
 
 
 class ModelRunner:
-    """Model backend for a single request at a time, using Transformers."""
+    """Run Transformers generation and explicit prefill and decode steps."""
 
     def __init__(self, config: EngineConfig) -> None:
         self.config = config
@@ -88,6 +93,7 @@ class ModelRunner:
             torch_dtype=dtype,
         ).to(self.device)
         forward_parameters = signature(self.model.forward).parameters
+        # Temporary: support both Transformers cache argument names in the dense cache adapter.
         self._cache_argument = "cache" if "cache" in forward_parameters else "past_key_values"
         self._prefill_options = {"logits_to_keep": 1} if "logits_to_keep" in forward_parameters else {}
         self.model.eval()
@@ -109,6 +115,7 @@ class ModelRunner:
             return_dict=True,
             **self._prefill_options,
         )
+        # Temporary: retain the cache created by Transformers until prefill writes to GPU blocks.
         state = DecodeState(self._read_cache(output), num_tokens)
         # Some models return every prompt logit. Keep only the final row alive.
         return output.logits[0, -1].clone(), state
@@ -120,6 +127,7 @@ class ModelRunner:
         if position >= self.config.max_model_len:
             raise ValueError("decode step would exceed max_model_len")
 
+        # Temporary: Transformers grows the dense cache here. GPU decode will append to blocks.
         output = self.model(
             input_ids=torch.tensor([[token_id]], dtype=torch.long, device=self.device),
             attention_mask=torch.ones((1, position + 1), dtype=torch.long, device=self.device),
@@ -132,6 +140,117 @@ class ModelRunner:
         state.num_cached_tokens += 1
         return output.logits[0, -1]
 
+    @torch.inference_mode()
+    def decode_batch(self, requests: Sequence[tuple[DecodeState, int]]) -> torch.Tensor:
+        """Advance active requests once and return one logits row per input pair."""
+        if not requests:
+            raise ValueError("decode batch must contain at least one request")
+        if len(requests) == 1:
+            state, token_id = requests[0]
+            return self.decode_step(state, token_id).unsqueeze(0)
+
+        states, token_ids = zip(*requests, strict=True)
+        if len({id(state) for state in states}) != len(states):
+            raise ValueError("decode batch cannot include a request twice")
+        lengths = [state.num_cached_tokens for state in states]
+        width = max(lengths)
+        if width >= self.config.max_model_len:
+            raise ValueError("decode step would exceed max_model_len")
+
+        # Temporary: assemble padded Transformers caches for a mixed-length forward.
+        # With GPU KV blocks, attention will read each request's history via its block table.
+        with record_function("decode_batch.pack_kv"):
+            histories = [
+                self._dense_cache_layers(state.cache, rows=1, width=length)
+                for state, length in zip(states, lengths, strict=True)
+            ]
+            left_padding = [width - length for length in lengths]
+            packed_layers = []
+            for layer in zip(*histories, strict=True):
+                keys, values = zip(*layer, strict=True)
+                packed_keys = self._pack_cache_rows(keys, left_padding)
+                packed_values = self._pack_cache_rows(values, left_padding)
+                packed_layers.append((packed_keys, packed_values))
+            packed_cache = self._make_cache(packed_layers, states[0].cache)
+
+        positions = torch.tensor(lengths, dtype=torch.long, device=self.device).unsqueeze(1)
+        # Cached tokens are right-aligned, but rotary positions count only real tokens.
+        attention_mask = torch.arange(width + 1, device=self.device) >= width - positions
+        output = self.model(
+            input_ids=torch.tensor(token_ids, dtype=torch.long, device=self.device).unsqueeze(1),
+            attention_mask=attention_mask,
+            position_ids=positions,
+            use_cache=True,
+            return_dict=True,
+            **{self._cache_argument: packed_cache},
+        )
+
+        # Temporary: rebuild each request's Transformers cache after the forward.
+        # With GPU KV blocks, new K/V will be written directly to each request's blocks.
+        with record_function("decode_batch.unpack_kv"):
+            layers = self._dense_cache_layers(
+                self._read_cache(output), rows=len(states), width=width + 1
+            )
+            caches = []
+            for row, state in enumerate(states):
+                start = left_padding[row]
+                # Clone each row so its lifetime is independent of the batch and its padding.
+                row_layers = [
+                    tuple(tensor[row : row + 1, :, start:, :].clone() for tensor in layer)
+                    for layer in layers
+                ]
+                caches.append(self._make_cache(row_layers, state.cache))
+
+        for state, cache in zip(states, caches, strict=True):
+            state.cache = cache
+            state.num_cached_tokens += 1
+        return output.logits[:, -1]
+
+    # The next three helpers belong to the temporary dense Transformers cache adapter.
+    @staticmethod
+    def _pack_cache_rows(rows: Sequence[torch.Tensor], left_padding: Sequence[int]) -> torch.Tensor:
+        padded_rows = [
+            pad(row, (0, 0, padding, 0)) if padding else row
+            for row, padding in zip(rows, left_padding, strict=True)
+        ]
+        return torch.cat(padded_rows)
+
+    @staticmethod
+    def _dense_cache_layers(
+        cache: Cache | tuple[tuple[torch.Tensor, ...], ...], *, rows: int, width: int
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if isinstance(cache, DynamicCache):
+            if any(getattr(cache, "is_sliding", ())) or getattr(cache, "offloading", False):
+                raise ValueError("batched decode requires a full, on-device KV cache")
+        elif not isinstance(cache, tuple):
+            raise TypeError("batched decode requires a dynamic or legacy KV cache")
+
+        layers = []
+        for keys, values, *_ in cache:
+            if keys is None or values is None:
+                raise ValueError("batched decode requires populated keys and values")
+            if any(
+                t.ndim != 4 or t.shape[0] != rows or t.shape[-2] != width for t in (keys, values)
+            ):
+                raise ValueError("KV cache shape does not match the decode batch")
+            layers.append((keys, values))
+        if not layers:
+            raise ValueError("batched decode requires a populated KV cache")
+        return layers
+
+    @staticmethod
+    def _make_cache(
+        layers: Sequence[tuple[torch.Tensor, ...]],
+        template: Cache | tuple[tuple[torch.Tensor, ...], ...],
+    ) -> Cache | tuple[tuple[torch.Tensor, ...], ...]:
+        if isinstance(template, tuple):
+            return tuple(layers)
+        cache = DynamicCache()
+        for index, (keys, values) in enumerate(layers):
+            cache.update(keys, values, index)
+        return cache
+
+    # Parity reference: the shared worker will own per-request sampling and stopping.
     @torch.inference_mode()
     def generate_greedy_token_ids(
         self, prompt_token_ids: Sequence[int], *, max_new_tokens: int
@@ -167,6 +286,7 @@ class ModelRunner:
             logits = self.decode_step(state, token_id)
         return output_ids
 
+    # Temporary: recover Transformers-owned cache state for the step runner.
     def _read_cache(self, output) -> Cache | tuple[tuple[torch.Tensor, ...], ...]:
         cache = getattr(output, "cache", None)
         if cache is None:
@@ -175,6 +295,7 @@ class ModelRunner:
             raise RuntimeError("model did not return a KV cache with use_cache=True")
         return cache
 
+    # Benchmark reference: the shared worker will drive serving with prefill and decode steps.
     def generate(
         self,
         prompt: str,
@@ -226,6 +347,7 @@ class ModelRunner:
             generation_time_seconds=generation_time,
         )
 
+    # Benchmark reference: this fixed batch runs to completion inside one model.generate() call.
     def generate_batch(
         self,
         prompts: list[str],
@@ -286,6 +408,8 @@ class ModelRunner:
             ))
         return results
 
+    # Baseline only: a dedicated Transformers generation thread drives this stream.
+    # The shared worker will publish tokens for both JSON and streaming requests.
     def stream(
         self,
         prompt: str,

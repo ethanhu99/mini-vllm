@@ -18,3 +18,22 @@ The [reference capture](qwen-rtx4080-baseline.json) contains the raw prompts, in
 ```bash
 HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_baseline benchmarks/results/qwen-rerun.json
 ```
+
+## Mixed-length decode baseline
+
+Captured on the RTX 4080 before integrating the shared API worker. The runner replays the saved greedy token IDs from the four HTTP fixtures, starting with prompt lengths of 6, 21, 26, and 93 tokens. Each round advances all four requests by 31 positions, with two warmup rounds and seven measured rounds per mode. The timed region includes cache updates and Python dispatch. Prefill, token selection, HTTP, and queueing are outside the timed region.
+
+| Mode | Median round time | Decode positions per second |
+| --- | ---: | ---: |
+| Four independent decode calls per step | 1,544.1 ms | 80.30 |
+| One mixed-length batch per step | 718.0 ms | 172.71 |
+
+The [decode capture](qwen-rtx4080-decode-baseline.json) includes all timing samples, runtime versions, and fingerprints of the runner and fixture. To rerun with the pinned Qwen revision cached locally, run this from the repository root.
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_decode_baseline benchmarks/results/qwen-decode-rerun.json
+```
+
+## Mixed-length decode profile
+
+`ModelRunner.decode_batch()` labels cache work with `decode_batch.pack_kv` and `decode_batch.unpack_kv`. On the same RTX 4080 and Qwen revision, an eight-step PyTorch CPU and CUDA profiler trace used four requests starting at the baseline prompt lengths of 6, 21, 26, and 93 tokens. The profiler attributed about **0.64 ms of CUDA kernel time to packing** and **0.83 ms to unpacking** per batch step, averaged over the trace. These ranges measure the temporary dense-cache conversion within the runner. The HTTP baseline above measures end-to-end request latency.

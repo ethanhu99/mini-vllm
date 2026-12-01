@@ -73,6 +73,8 @@ For the original six-week cadence, use week 1 to reproduce the model and capture
 
 The single-request step runner was verified on the RTX 4080 with Transformers 5.24.1 and the pinned Qwen revision in the [baseline capture](../benchmarks/qwen-rtx4080-baseline.json). It reproduced all 128 greedy token IDs across the four prompts, including Qwen's configured repetition penalty.
 
+`ModelRunner.decode_batch()` now runs one forward for mixed-length active requests. It left-pads their dense Transformers KV caches for the forward, masks the padding, and restores independent caches afterward. The RTX 4080 check matched all four baseline outputs plus a request that reached EOS while the others continued. [Packing measurements](../benchmarks/README.md#mixed-length-decode-profile)
+
 ### Share one worker between both API paths
 
 ```mermaid

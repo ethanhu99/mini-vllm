@@ -1,7 +1,9 @@
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+from transformers import Qwen2Config, Qwen2ForCausalLM
 
 import engine.model_runner as model_runner_module
 from engine.config import EngineConfig
@@ -170,3 +172,44 @@ def test_step_runner_checks_context_limit(fake_backend):
     runner.decode_step(state, 2)
     with pytest.raises(ValueError, match="exceed max_model_len"):
         runner.decode_step(state, 3)
+
+
+def test_batched_decode_matches_independent_requests_when_membership_changes(
+    fake_backend,
+    monkeypatch,
+):
+    model = Qwen2ForCausalLM(
+        Qwen2Config(
+            vocab_size=32,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+        )
+    )
+    monkeypatch.setattr(
+        model_runner_module.AutoModelForCausalLM,
+        "from_pretrained",
+        lambda *args, **kwargs: model,
+    )
+    runner = build_engine().model_runner
+    prompts = [[1, 2], [3, 4, 5, 6, 7], [8, 9, 10]]
+    states = [runner.prefill(prompt)[1] for prompt in prompts]
+    references = [runner.prefill(prompt)[1] for prompt in prompts]
+
+    for requests in [[(1, 11), (0, 12)], [(2, 13), (1, 14)], [(1, 15)]]:
+        with patch.object(model, "forward", wraps=model.forward) as forward:
+            actual = runner.decode_batch([(states[index], token) for index, token in requests])
+            forward.assert_called_once()
+
+        expected = torch.stack(
+            [runner.decode_step(references[index], token) for index, token in requests]
+        )
+        torch.testing.assert_close(actual, expected)
+        assert [state.num_cached_tokens for state in states] == [
+            state.num_cached_tokens for state in references
+        ]
+
+    with pytest.raises(ValueError, match="request twice"):
+        runner.decode_batch([(states[0], 16), (states[0], 17)])

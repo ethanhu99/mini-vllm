@@ -1,0 +1,58 @@
+{
+  "captured_at_utc": "2026-12-01T00:02:42+00:00",
+  "base_commit": "82c623fabf72a599287e00af0557eb18a9aef5fb",
+  "model_runner_sha256": "f39fac37c06501ca577a166de7018e1f28a62cfaf7882474f55393d27d2c83d9",
+  "reference_capture": "qwen-rtx4080-baseline.json",
+  "reference_sha256": "fb2a00327804ca2c2ebb77a1b614c736a78d139005f46805d86880c6ee0bca1e",
+  "model": "Qwen/Qwen2.5-1.5B-Instruct",
+  "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+  "dtype": "float16",
+  "gpu": "NVIDIA GeForce RTX 4080",
+  "driver": "621.40",
+  "torch": "2.15.0+cu132",
+  "cuda": "13.2",
+  "transformers": "5.24.1",
+  "attention_backend": "sdpa",
+  "prompt_token_counts": {
+    "short": 6,
+    "medium": 26,
+    "long": 93,
+    "punctuation": 21
+  },
+  "warmup_rounds_per_mode": 2,
+  "decode_steps_per_request": 31,
+  "decode_positions_per_round": 124,
+  "measurement": "CPU wall time bracketed by CUDA synchronization; prefill excluded",
+  "samples_ms": {
+    "independent": [
+      1655.886,
+      1543.398,
+      1544.122,
+      1624.708,
+      1491.356,
+      1507.645,
+      1875.415
+    ],
+    "mixed_length_batch": [
+      693.398,
+      767.553,
+      717.967,
+      731.982,
+      629.853,
+      636.303,
+      832.72
+    ]
+  },
+  "summary": {
+    "independent": {
+      "median_round_ms": 1544.122,
+      "median_ms_per_four_request_step": 49.81,
+      "decode_positions_per_second": 80.3
+    },
+    "mixed_length_batch": {
+      "median_round_ms": 717.967,
+      "median_ms_per_four_request_step": 23.16,
+      "decode_positions_per_second": 172.71
+    }
+  }
+}

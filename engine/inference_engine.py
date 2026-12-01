@@ -13,6 +13,7 @@ from engine.request import InferenceRequest
 from engine.scheduler import Scheduler
 
 
+# Temporary: this queue item serves only the fixed JSON microbatch worker.
 class _PendingGeneration:
     def __init__(self, request: InferenceRequest, cancellation_event: Event | None) -> None:
         self.request = request
@@ -26,10 +27,12 @@ class InferenceEngine:
     def __init__(self, config: EngineConfig | None = None) -> None:
         self.config = config or EngineConfig()
         self.model_runner = ModelRunner(self.config)
+        # Temporary: serialize fixed batches and the separate streaming path on the model.
         self._execution_lock = Lock()
         self._queue_condition = Condition()
         self._pending: deque[_PendingGeneration] = deque()
         self.scheduler = Scheduler(self.config.max_num_seqs)
+        # Temporary: the shared worker will advance the active requests one token at a time.
         self._batch_thread = Thread(target=self._batch_loop, name="mini-vllm-batcher", daemon=True)
         self._batch_thread.start()
 
@@ -46,6 +49,8 @@ class InferenceEngine:
         cancellation_event: Event | None = None,
     ) -> GenerationResult:
         """Queue a request and wait for its scheduler-admitted batch result."""
+        # Temporary: JSON creates its own queue item and scheduler ID here.
+        # Both API routes will submit through the shared queue with the API request ID.
         request = InferenceRequest(
             request_id=str(uuid4()),
             prompt=prompt,
@@ -58,6 +63,8 @@ class InferenceEngine:
             self._queue_condition.notify()
         return pending.future.result()
 
+    # Temporary: group compatible arrivals and run each group to completion.
+    # Continuous batching admits queued requests between decode steps.
     def _batch_loop(self) -> None:
         while True:
             with self._queue_condition:
@@ -116,6 +123,7 @@ class InferenceEngine:
                                 temperature=active[0].request.temperature,
                             )
                         except ValueError:
+                            # Temporary: the shared worker will validate context before admission.
                             # A bad prompt (for example, one beyond the context limit)
                             # must not fail its otherwise valid batch peers.
                             results = []
@@ -156,6 +164,7 @@ class InferenceEngine:
         input_token_callback: Callable[[int], None] | None = None,
     ) -> Iterator[str]:
         """Yield text fragments while holding the single model execution slot."""
+        # Temporary: streaming bypasses batch admission and holds the model for the entire stream.
         with self._execution_lock:
             yield from self.model_runner.stream(
                 prompt,

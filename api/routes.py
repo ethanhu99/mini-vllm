@@ -85,6 +85,8 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
 
     request_id = str(uuid4())
     cancellation_event = Event()
+    # Temporary: dispatch JSON through the blocking fixed-batch interface.
+    # Both routes will submit to the shared worker and consume per-request events.
     generation = _run_in_thread(
         engine.generate,
         payload.prompt,
@@ -147,6 +149,8 @@ async def generate_stream(
 
     request_id = str(uuid4())
     cancellation_event = Event()
+    # Temporary: callbacks and thread-pool iteration adapt the Transformers streamer to SSE.
+    # The shared worker will publish token events and request usage directly.
     generated_token_count = [0]
     input_token_count = [0]
 
