@@ -206,6 +206,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
                 max_new_tokens=payload.max_tokens,
                 temperature=payload.temperature,
                 cancellation_event=cancellation_event,
+                request_id=request_id,
             )
         completion = _await_completion(generation, request)
         if payload.timeout_seconds is None:

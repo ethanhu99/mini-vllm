@@ -26,6 +26,7 @@ from benchmarks.capture_baseline import serve_api
 from benchmarks.capture_quantization import load_runner
 from benchmarks.capture_transformers_baseline import REFERENCE, generate_greedy
 from benchmarks.gpu_memory import measure_gpu_memory
+from benchmarks.gpu_utilization import SAMPLE_INTERVAL_MS, sample_gpu_utilization
 from benchmarks.load_test import MAX_REPLAY_CLIENTS, WorkloadRequest, replay_http
 from benchmarks.results import (
     RequestResult,
@@ -34,6 +35,7 @@ from benchmarks.results import (
     summarize_trials,
     write_report,
 )
+from benchmarks.timing import RequestTiming, ServerTiming, trace_transformers
 from benchmarks.workloads import (
     Scenario,
     load_suite,
@@ -58,6 +60,7 @@ MODES = (
 )
 QUANTIZED = {"paged-int8": "int8", "paged-int4": "int4"}
 FIXED = ("serialized", "microbatch")
+STREAMING = MODES[3:]
 
 
 def benchmark(engine: InferenceEngine, prompt: str, iterations: int = 3) -> list[float]:
@@ -88,14 +91,16 @@ def replay_direct(runner: ModelRunner, workload: list[WorkloadRequest]) -> Trial
     for item in workload:
         started = monotonic()
         row = RequestResult(item.request_id, None, started - origin, 0.0)
+        timing = RequestTiming(started)
         try:
-            prompt_ids, output_ids, row.text = generate_greedy(
-                runner.model,
-                runner.tokenizer,
-                item.prompt,
-                item.max_tokens,
-                max_model_len=runner.config.max_model_len,
-            )
+            with trace_transformers(runner, [timing]):
+                prompt_ids, output_ids, row.text = generate_greedy(
+                    runner.model,
+                    runner.tokenizer,
+                    item.prompt,
+                    item.max_tokens,
+                    max_model_len=runner.config.max_model_len,
+                )
             row.input_tokens = prompt_ids.numel()
             row.output_tokens = len(output_ids)
             row.output_token_ids = output_ids
@@ -105,22 +110,29 @@ def replay_direct(runner: ModelRunner, workload: list[WorkloadRequest]) -> Trial
         except (RuntimeError, ValueError) as exc:
             row.error = f"{type(exc).__name__}: {exc}"
         row.latency_seconds = monotonic() - started
+        timing.annotate(row, origin)
         rows.append(row)
     return Trial(monotonic() - origin, rows)
 
 
 def measure_trials(run: Callable[[], Trial], device: torch.device, warmups: int, rounds: int):
     warmup_failures = []
-    for index in range(warmups):
-        warmup_failures.extend(
-            {"warmup": index + 1, **asdict(row)} for row in run().requests if row.error is not None
-        )
     trials = []
-    for _ in range(rounds):
-        with measure_gpu_memory(device) as memory:
-            trial = run()
-        trial.gpu_memory = memory
-        trials.append(trial)
+    with sample_gpu_utilization(device) as utilization:
+        for index in range(warmups):
+            warmup_failures.extend(
+                {"warmup": index + 1, **asdict(row)}
+                for row in run().requests
+                if row.error is not None
+            )
+        for _ in range(rounds):
+            with measure_gpu_memory(device) as memory:
+                started = monotonic()
+                trial = run()
+                finished = monotonic()
+            trial.gpu_memory = memory
+            trial.gpu_utilization = utilization(started, finished)
+            trials.append(trial)
     return trials, warmup_failures
 
 
@@ -206,6 +218,7 @@ def run_serving(mode, config, scenarios, args, reference, startup, *, check_pari
         startup["attention_backend"] = runner.model.config._attn_implementation
         if runner.kv_cache is not None:
             startup["kv_cache_bytes"] = runner.kv_cache.storage_bytes
+        timing = ServerTiming(engine)
         batch_sizes = []
         generate_batch = runner.generate_batch
 
@@ -215,11 +228,15 @@ def run_serving(mode, config, scenarios, args, reference, startup, *, check_pari
 
         def run(scenario):
             batch_sizes.clear()
+            timing.start_trial()
             trial = replay_http(
                 url,
                 scenario.requests,
                 client_concurrency=scenario.client_concurrency or MAX_REPLAY_CLIENTS,
+                stream=args.protocol == "sse",
+                annotate=timing.annotate,
             )
+            timing.finish_trial(trial)
             if mode in FIXED:
                 trial.fixed_batch_sizes = batch_sizes.copy()
             return trial
@@ -229,7 +246,7 @@ def run_serving(mode, config, scenarios, args, reference, startup, *, check_pari
             if mode in FIXED
             else nullcontext()
         )
-        with serve_api(application) as url, observe:
+        with serve_api(application) as url, observe, timing.observe():
             startup["wall_seconds"] = monotonic() - origin
             return measure_scenarios(
                 mode,
@@ -265,7 +282,11 @@ def run_mode(mode, snapshot, scenarios, args, reference):
     startup = {}
     result = {
         "status": "failed",
-        "transport": "in-process" if mode == "direct" else "loopback HTTP POST /generate",
+        "transport": (
+            "in-process"
+            if mode == "direct"
+            else f"loopback HTTP POST {'/generate/stream' if args.protocol == 'sse' else '/generate'}"
+        ),
         "startup": startup,
     }
     try:
@@ -333,6 +354,7 @@ def main() -> int:
     )
     parser.add_argument("--cases", nargs="+", help="select named cases from a load suite")
     parser.add_argument("--modes", nargs="+", choices=MODES, help="select benchmark modes")
+    parser.add_argument("--protocol", choices=("json", "sse"), help="HTTP response protocol")
     parser.add_argument("--device", choices=("cuda", "cpu"))
     parser.add_argument("--warmups", type=int, help="warmup trials per case and mode")
     parser.add_argument("--rounds", type=int, help="measured trials per case and mode")
@@ -370,8 +392,9 @@ def main() -> int:
         parser.error("device must be cuda or cpu")
     if args.device == "cuda" and not torch.cuda.is_available():
         parser.error("CUDA is unavailable. Use --device cpu for a functional smoke run.")
-    if settings.get("http_protocol", "json") != "json":
-        parser.error("the shared harness currently supports the JSON HTTP protocol")
+    args.protocol = args.protocol or settings.get("http_protocol", "json")
+    if args.protocol not in ("json", "sse"):
+        parser.error("HTTP protocol must be json or sse")
     if args.warmups is None:
         args.warmups = settings.get("warmups", 1 if args.multi_case else 2)
     if args.rounds is None:
@@ -393,6 +416,11 @@ def main() -> int:
     ):
         parser.error("expected a nonempty list of supported modes")
     modes = list(dict.fromkeys(modes))
+    if args.protocol == "sse":
+        if args.modes is None:
+            modes = [mode for mode in modes if mode in STREAMING]
+        if not modes or any(mode not in STREAMING for mode in modes):
+            parser.error("SSE comparisons use continuous modes; select them with --modes")
     args.engine_configs = settings.get("engine_configs", {})
     if not isinstance(args.engine_configs, dict):
         parser.error("engine_configs must be an object keyed by mode")
@@ -422,7 +450,7 @@ def main() -> int:
         check=False,
     )
     report = {
-        "format_version": 2,
+        "format_version": 3,
         "metadata": {
             "captured_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
             "commit": commit or None,
@@ -444,9 +472,10 @@ def main() -> int:
             "warmups_per_mode": args.warmups,
             "trials_per_mode": args.rounds,
             "max_http_clients": MAX_REPLAY_CLIENTS,
+            "gpu_utilization_sample_interval_ms": SAMPLE_INTERVAL_MS,
         },
         "run_config": {
-            "http_protocol": "json",
+            "http_protocol": args.protocol,
             "device": args.device,
             "modes": modes,
             "require_modes": strict_modes,

@@ -152,7 +152,9 @@ Step 3 evaluated TorchAO INT8 and packed INT4 weight-only quantization on the pa
 
 Step 1 provides a single command for the shared JSON serving comparison, including paged FP16, BF16, INT8, and INT4. The report embeds the workload for replay and reports direct Transformers timings separately. [Shared serving comparison](../benchmarks/README.md#shared-serving-comparison)
 
-Step 2 adds mixed workloads at client concurrency 1, 2, 4, and 8 and at arrival rates of 4 and 12 requests per second. The report saves the scenarios and run settings for replay and records how closely the client met the scheduled arrival rate. Step 3 will add the remaining queue, token timing, GPU utilization, and KV occupancy metrics. [Concurrency and sustained arrivals](../benchmarks/README.md#concurrency-and-sustained-arrivals)
+Step 2 adds mixed workloads at client concurrency 1, 2, 4, and 8 and at arrival rates of 4 and 12 requests per second. The report saves the scenarios and run settings for replay and records how closely the client met the scheduled arrival rate. [Concurrency and sustained arrivals](../benchmarks/README.md#concurrency-and-sustained-arrivals)
+
+Step 3 records engine and client queue time, engine TTFT, inter-token latency, and paged KV occupancy in the shared harness. Continuous modes can replay the same workloads over SSE to measure client time to first visible text. The reports also include device-wide GPU utilization samples where available. [Queue, token timing, and GPU activity](../benchmarks/README.md#queue-token-timing-and-gpu-activity)
 
 **Done when** a documented command can reproduce the comparison, failures are visible alongside successes, and charts can be traced to the workload and configuration that generated them.
 

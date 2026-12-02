@@ -4,9 +4,11 @@ from dataclasses import asdict
 from io import BytesIO
 from threading import Barrier, Lock
 from time import monotonic
+from types import SimpleNamespace
 from urllib.error import HTTPError
 
 import pytest
+import torch
 
 from benchmarks import benchmark as benchmark_cli
 from benchmarks.benchmark import load_workload
@@ -20,6 +22,7 @@ from benchmarks.results import (
     summarize_trials,
     write_report,
 )
+from benchmarks.timing import RequestTiming, trace_transformers
 
 
 @pytest.mark.parametrize("text", ["", "visible"])
@@ -85,6 +88,11 @@ def test_http_replay_saves_order_arrivals_and_failures(monkeypatch, tmp_path):
     assert ok.server_request_id == "server-ok"
     assert ok.output_tokens == 1 and ok.error is None
     assert ok.server_latency_seconds == pytest.approx(0.012)
+    assert (
+        ok.scheduled_offset_seconds
+        <= ok.client_enqueued_offset_seconds
+        <= ok.started_offset_seconds
+    )
     assert error.scheduled_offset_seconds == 0.02
     assert error.started_offset_seconds >= error.scheduled_offset_seconds
     assert error.http_status == 429 and error.error == 'HTTP 429: {"detail":"queue full"}'
@@ -100,6 +108,61 @@ def test_http_replay_saves_order_arrivals_and_failures(monkeypatch, tmp_path):
     )
     assert load_workload(path, {}) == workload
     assert json.loads(path.read_text())["trial"]["requests"][1]["error"] == error.error
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_shared_sse_replay_times_visible_text_and_accepts_eos_only(monkeypatch, visible):
+    class Response(BytesIO):
+        status = 200
+
+    fragment = b'event: token\ndata: {"text":"visible"}\n\n' if visible else b""
+    response = Response(
+        b'event: request\ndata: {"request_id":"server-id"}\n\n'
+        + fragment
+        + b'event: usage\ndata: {"input_tokens":4,"output_tokens":1,"finish_reason":"eos"}\n\n'
+        + b"event: done\ndata: [DONE]\n\n"
+    )
+
+    def post(url, payload, *, timeout):
+        assert url.endswith("/generate/stream")
+        return response
+
+    monkeypatch.setattr("benchmarks.load_test.post_json", post)
+    workload = [WorkloadRequest("one", "prompt", 0, 1)]
+    row = replay_http("http://localhost/generate", workload, stream=True).requests[0]
+    assert row.error is None and row.output_tokens == 1
+    assert row.server_request_id == "server-id"
+    assert row.text == ("visible" if visible else "")
+    assert (row.time_to_first_text_seconds is not None) == visible
+
+
+def test_transformers_timing_preserves_stopping_criteria_and_excludes_padding(monkeypatch):
+    times = iter([1.1, 1.2, 1.3, 1.4])
+    monkeypatch.setattr("benchmarks.timing.monotonic", lambda: next(times))
+
+    def existing(*_):
+        return False
+
+    def generate(*, stopping_criteria):
+        original, record = stopping_criteria
+        assert original is existing
+        for _ in range(3):
+            assert record(None, None) is False
+
+    runner = SimpleNamespace(model=SimpleNamespace(generate=generate), device=torch.device("cpu"))
+    traces = [RequestTiming(1.0), RequestTiming(1.04)]
+    with trace_transformers(runner, traces):
+        runner.model.generate(stopping_criteria=[existing])
+    eos = RequestResult("a", 0, 0, 0.5, output_tokens=1, finish_reason="eos")
+    full = RequestResult("b", 0, 0, 0.5, output_tokens=3, finish_reason="length")
+    for trace, row in zip(traces, [eos, full], strict=True):
+        trace.annotate(row, 1.0)
+    assert eos.sampled_token_offsets_seconds == pytest.approx([0.2])
+    assert full.sampled_token_offsets_seconds == pytest.approx([0.2, 0.3, 0.4])
+    summary = summarize_trials([Trial(0.5, [eos, full])])
+    assert summary["p50_engine_ttft_seconds"] == pytest.approx(0.18)
+    assert summary["p50_engine_queue_seconds"] == pytest.approx(0.08)
+    assert summary["p95_inter_token_seconds"] == pytest.approx(0.1)
 
 
 @pytest.mark.parametrize(

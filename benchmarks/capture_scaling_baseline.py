@@ -117,7 +117,7 @@ def read_stream(url, prompt, max_tokens, submitted, published):
 
 
 def timed_requests(device, clients, request, plan, *, burst):
-    def client(item, _started):
+    def client(item, _started, _queued):
         prompt, cap = item
         return request(prompt, cap)
 

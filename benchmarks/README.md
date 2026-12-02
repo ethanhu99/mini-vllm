@@ -46,6 +46,22 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchma
   --cases concurrency-8 arrivals-12 --modes continuous-paged
 ```
 
+## Queue, token timing, and GPU activity
+
+Shared benchmark reports include per-request timestamps relative to trial start and p50/p95 summaries in seconds. Client queue time runs from submission to the client executor to HTTP launch. Scheduled-to-launch delay also includes any delay before executor submission. Engine queue time runs from engine submission to prefill start and includes prompt preparation. Engine TTFT runs from engine submission to the first sampled token. Inter-token latency measures the time between consecutive sampled tokens, including a sampled EOS. For direct Transformers, first-token timing starts at the in-process request call and the client and engine queue summaries are empty.
+
+JSON replay measures engine timing for every serving mode, including fixed microbatching. Transformers generation records CUDA events after each token selection and reads them when generation completes. Fixed-batch rows share the step timestamps up to their own completion. Continuous batching records token timestamps on the worker. To measure client time to first visible text, run a separate SSE replay with continuous modes.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-token-timing-sse.json --workload benchmarks/results/qwen-load-suite.json \
+  --protocol sse --cases concurrency-8 arrivals-4 arrivals-12 --modes continuous continuous-paged
+```
+
+First-text timing runs from the HTTP launch to the first nonempty SSE text event. A completed stream with no visible text keeps a null first-text value and still contributes to engine timing and throughput. SSE replays use continuous modes because legacy streaming bypasses fixed microbatch admission.
+
+Each timed trial records peak allocated and reserved CUDA memory. Where available, the harness samples device-wide GPU activity with `nvidia-smi` every 200 ms and reports the sample count, mean, p95, and peak. Short trials can contain zero samples. Unavailable telemetry is recorded with a reason and null summary values. Paged modes also report peak committed tokens, peak reserved blocks, minimum free blocks, capacity stalls, and free blocks at trial end.
+
 ## GPU memory measurements
 
 Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.

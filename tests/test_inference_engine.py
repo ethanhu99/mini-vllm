@@ -243,6 +243,8 @@ def test_all_http_timeouts_stop_fixed_batch_and_unblock_next_request(fake_backen
 
 
 def test_microbatch_uses_stable_temperature_on_both_routes(tiny_qwen, monkeypatch):
+    # Match the fake tokenizer's EOS IDs so random tiny-model weights can select either ID.
+    tiny_qwen.generation_config.eos_token_id = [0, 5]
     engine = build_engine()
     monkeypatch.setattr(app, "state", State({"engine": engine}))
     with TestClient(app) as client:

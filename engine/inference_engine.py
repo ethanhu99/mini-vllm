@@ -51,12 +51,11 @@ class InferenceEngine:
         max_new_tokens: int = 128,
         temperature: float = 0.0,
         cancellation_event: Event | None = None,
+        request_id: str | None = None,
     ) -> GenerationResult:
         """Queue a request and wait for its scheduler-admitted batch result."""
-        # Temporary: JSON creates its own queue item and scheduler ID here.
-        # Both API routes will submit through the shared queue with the API request ID.
         request = InferenceRequest(
-            request_id=str(uuid4()),
+            request_id=request_id if request_id is not None else str(uuid4()),
             prompt=prompt,
             max_tokens=max_new_tokens,
             temperature=temperature,
