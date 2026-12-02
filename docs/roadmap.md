@@ -150,6 +150,8 @@ Step 3 evaluated TorchAO INT8 and packed INT4 weight-only quantization on the pa
 3. Measure engine and client queue time consistently, end-to-end p50/p95 latency, TTFT, inter-token latency, output tokens/sec, completed requests/sec, GPU utilization where available, peak allocated and reserved CUDA memory, and KV occupancy. Measure engine TTFT from engine submission to the first sampled token. Measure client time to first visible text and label it separately because SSE may buffer text across tokens. Calculate output throughput from generated tokens divided by the wall time for the entire measured run.
 4. Extend `/metrics` and the existing dashboard helper with queue depth, active requests, failures, cancellations, and cache occupancy. Export per-request records and summary tables locally. Publish aggregate charts for throughput, p95 TTFT, and peak memory by concurrency. Include one request timeline demonstrating mid-generation admission. A Python plotting script is enough for the report. Prometheus and Grafana can extend the live demo.
 
+Step 1 provides a single command for the shared JSON serving comparison, including paged FP16, BF16, INT8, and INT4. The report embeds the workload for replay and reports direct Transformers timings separately. Step 2 will add the concurrency sweep and sustained arrivals with mixed prompt lengths and output budgets. [Shared serving comparison](../benchmarks/README.md#shared-serving-comparison)
+
 **Done when** a documented command can reproduce the comparison, failures are visible alongside successes, and charts can be traced to the workload and configuration that generated them.
 
 ## 8. Package, verify, and publish

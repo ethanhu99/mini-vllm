@@ -94,11 +94,13 @@ def capture_fixtures(runner: ModelRunner) -> dict:
 
 
 @contextmanager
-def serve_api():
+def serve_api(application=app):
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
-        server = uvicorn.Server(uvicorn.Config(app, access_log=False, log_level="warning"))
+        server = uvicorn.Server(
+            uvicorn.Config(application, access_log=False, log_level="warning")
+        )
         worker = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         worker.start()
         try:
@@ -111,6 +113,8 @@ def serve_api():
         finally:
             server.should_exit = True
             worker.join(timeout=10)
+            if worker.is_alive():
+                raise RuntimeError("Benchmark API did not shut down")
 
 
 def measure_api(engine: InferenceEngine, fixtures: dict, rounds: int) -> dict:

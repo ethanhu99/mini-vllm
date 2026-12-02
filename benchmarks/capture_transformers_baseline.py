@@ -21,6 +21,22 @@ REFERENCE = Path(__file__).with_name("qwen-rtx4080-baseline.json")
 
 
 @torch.inference_mode()
+def generate_greedy(model, tokenizer, prompt, max_new_tokens, *, max_model_len=None):
+    inputs = tokenizer(prompt, return_tensors="pt")
+    prompt_ids = inputs.input_ids[0]
+    if max_model_len is not None and prompt_ids.numel() + max_new_tokens > max_model_len:
+        raise ValueError("prompt plus max_tokens exceeds max_model_len")
+    generated = model.generate(
+        **inputs.to(model.device),
+        max_new_tokens=max_new_tokens,
+        do_sample=False,
+        pad_token_id=tokenizer.eos_token_id,
+    )
+    output_ids = generated[0, prompt_ids.numel() :].tolist()
+    return prompt_ids, output_ids, tokenizer.decode(output_ids, skip_special_tokens=True)
+
+
+@torch.inference_mode()
 def measure_round(model, tokenizer, fixtures, max_new_tokens):
     latencies = {}
     outputs = {}
@@ -28,18 +44,9 @@ def measure_round(model, tokenizer, fixtures, max_new_tokens):
     started = perf_counter()
     for name, fixture in fixtures.items():
         request_started = perf_counter()
-        inputs = tokenizer(fixture["prompt"], return_tensors="pt")
-        prompt_ids = inputs.input_ids[0]
-        generated = model.generate(
-            **inputs.to(model.device),
-            max_new_tokens=max_new_tokens,
-            do_sample=False,
-            pad_token_id=tokenizer.eos_token_id,
-        )
-        output_ids = generated[0, prompt_ids.numel() :].tolist()
-        text = tokenizer.decode(output_ids, skip_special_tokens=True)
+        output = generate_greedy(model, tokenizer, fixture["prompt"], max_new_tokens)
         latencies[name] = (perf_counter() - request_started) * 1_000
-        outputs[name] = (prompt_ids, output_ids, text)
+        outputs[name] = output
     workload_ms = (perf_counter() - started) * 1_000
 
     for name, (prompt_ids, output_ids, text) in outputs.items():

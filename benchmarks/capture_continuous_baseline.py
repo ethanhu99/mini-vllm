@@ -11,7 +11,6 @@ from statistics import median
 from threading import Barrier
 from time import perf_counter, sleep
 from unittest.mock import patch
-from urllib.request import Request, urlopen
 
 import torch
 from huggingface_hub import snapshot_download
@@ -19,6 +18,7 @@ from huggingface_hub import snapshot_download
 from api.server import app
 from benchmarks.capture_baseline import serve_api, summarize
 from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
+from benchmarks.load_test import post_json
 from engine.config import EngineConfig
 from engine.continuous_engine import ContinuousInferenceEngine
 from engine.inference_engine import InferenceEngine
@@ -31,8 +31,7 @@ LONG_MAX_TOKENS = 64
 
 def post(url, prompt, max_tokens):
     payload = {"prompt": prompt, "max_tokens": max_tokens, "temperature": 0.0}
-    request = Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json"})
-    return urlopen(request, timeout=60)
+    return post_json(url, payload)
 
 
 def generate(url, prompt, max_tokens):

@@ -107,12 +107,12 @@ class GenerationHandle:
 class ContinuousInferenceEngine:
     """Own request state, model forwards, and cache lifetimes on one worker thread."""
 
-    def __init__(self, config: EngineConfig) -> None:
+    def __init__(self, config: EngineConfig, *, runner: ModelRunner | None = None) -> None:
         if config.max_pending_requests < 1 or config.stream_buffer_tokens < 1:
             raise ValueError("queue and stream buffer limits must be positive")
         self.config = config
         self.scheduler = Scheduler(config.max_num_seqs)
-        self.model_runner = ModelRunner(config)
+        self.model_runner = ModelRunner(config) if runner is None else runner
         self.kv_cache = self.model_runner.kv_cache if config.use_paged_kv_cache else None
         self.cache_capacity_stalls = 0
         self._condition = Condition()

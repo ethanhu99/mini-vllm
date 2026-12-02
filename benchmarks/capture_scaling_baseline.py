@@ -13,8 +13,7 @@ from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
-from threading import Barrier
-from time import monotonic, sleep
+from time import monotonic
 from unittest.mock import patch
 from urllib.error import URLError
 
@@ -25,6 +24,7 @@ from api.server import app
 from benchmarks.capture_baseline import serve_api
 from benchmarks.capture_continuous_baseline import REFERENCE, post
 from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
+from benchmarks.load_test import run_schedule
 from benchmarks.results import p95
 from engine.config import EngineConfig
 from engine.continuous_engine import ContinuousInferenceEngine, GenerationHandle
@@ -117,24 +117,14 @@ def read_stream(url, prompt, max_tokens, submitted, published):
 
 
 def timed_requests(device, clients, request, plan, *, burst):
-    barrier = Barrier(len(plan) + 1, timeout=10) if burst else None
-
-    def client(prompt, cap):
-        if barrier:
-            barrier.wait()
+    def client(item, _started):
+        prompt, cap = item
         return request(prompt, cap)
 
     with measure_gpu_memory(device) as memory:
-        started = monotonic()
-        jobs = []
-        for offset, prompt, cap in plan:
-            if not burst:
-                sleep(max(0.0, started + offset - monotonic()))
-            jobs.append(clients.submit(client, prompt, cap))
-        if barrier:
-            barrier.wait()
-        samples = [job.result() for job in jobs]
-        wall_seconds = monotonic() - started
+        started, wall_seconds, samples = run_schedule(
+            clients, [(offset, (prompt, cap)) for offset, prompt, cap in plan], client, burst=burst
+        )
     for row, (offset, _, cap) in zip(samples, plan, strict=True):
         row["actual_arrival_ms"] = round((row.pop("started_at") - started) * 1_000, 3)
         row["scheduled_arrival_ms"] = round(offset * 1_000, 3)

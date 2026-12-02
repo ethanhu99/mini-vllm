@@ -231,8 +231,7 @@ def run_benchmarks(runner, scaling, num_rounds):
         "mixed_eight": (32, 256, 1024, 1792) * 2,
     }
     benchmarks = {}
-    with patch("engine.continuous_engine.ModelRunner", return_value=runner):
-        engine = ContinuousInferenceEngine(runner.config)
+    engine = ContinuousInferenceEngine(runner.config, runner=runner)
     try:
         for name, lengths in cases.items():
             prompts = [scaling[str(length)] for length in lengths]

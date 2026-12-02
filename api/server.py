@@ -18,6 +18,11 @@ async def lifespan(app: FastAPI):
         await to_thread(close_engine, app)
 
 
-app = FastAPI(title="MiniVLLM", version="0.1.0", lifespan=lifespan)
-app.state.engine = None
-app.include_router(router)
+def create_app() -> FastAPI:
+    app = FastAPI(title="MiniVLLM", version="0.1.0", lifespan=lifespan)
+    app.state.engine = None
+    app.include_router(router)
+    return app
+
+
+app = create_app()

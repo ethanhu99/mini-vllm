@@ -4,6 +4,27 @@ Greedy fixture capture and the scaling warmups validate model scores before reco
 
 Store benchmark scripts here. Report model, hardware, dtype, prompt/output lengths, concurrency, warmup policy, and measurements with every result. Keep generated result files out of version control unless they are summarized in documentation.
 
+## Shared serving comparison
+
+Run from the repository root with the pinned Qwen2.5-1.5B-Instruct snapshot already cached. The default workload sends all four saved greedy prompts in one burst, with a 32-token cap per request. By default, each mode gets two warmups and three measured trials. For INT8 and INT4, make the optional TorchAO 0.18.0 dependency available using the [weight-only quantization setup](#weight-only-quantization). The CLI records these modes as skipped when TorchAO is absent.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-shared-serving.json --rounds 7
+```
+
+The report embeds the workload and can be used as input to a new run. A standalone workload JSON uses a top-level `requests` array. Each row has a unique `request_id`, a `prompt`, an `offset_seconds` relative to trial start, a `max_tokens` cap, and an optional `temperature` of 0. List requests in order of scheduled arrival. Reuse a common cap for requests intended to form a fixed microbatch.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-shared-serving-replay.json \
+  --workload benchmarks/results/qwen-shared-serving.json
+```
+
+All serving modes use the same loopback `POST /generate` route. The serialized reference accepts the same arrivals with one active sequence and a zero batch wait. Trials include client-observed wall time and per-request latency, actual launch offsets, API request IDs, usage, and failures. They also record PyTorch CUDA allocator peaks and any fixed batch sizes. Output throughput uses completed requests' generated token counts divided by the wall time of the whole trial. The direct Transformers section processes the same requests serially in process, with no arrival pacing. Startup is recorded separately. Paged INT8 and INT4 use BF16 activations and KV storage, with a paged BF16 control.
+
+For a shorter run, pass `--rounds 1 --warmups 1`. Use `--modes` followed by one or more names from `--help` to select specific modes. The CLI writes the results and returns a nonzero exit status for a failed mode or an explicitly selected mode that was skipped.
+
 ## GPU memory measurements
 
 Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.
