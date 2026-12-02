@@ -3,7 +3,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from engine.sampling import Sampler
+from engine.sampling import Sampler, validate_model_scores
 
 
 @pytest.fixture(
@@ -54,6 +54,29 @@ def test_small_positive_temperature_keeps_maximum_logits_valid(device):
     logits = torch.tensor([0.0, 1.0, 0.5], device=device)
     assert Sampler().sample(logits, temperature=1e-300).item() == 1
     assert Sampler().sample(logits, temperature=5e-324).item() == 1
+
+
+def test_extremely_small_temperature_preserves_exact_ties_without_float64(device):
+    logits = torch.tensor([[3.0, 3.0, 2.0, -torch.inf]], device=device).repeat(64, 1)
+    with patch.object(torch, "multinomial", wraps=torch.multinomial) as draw:
+        result = Sampler().sample(
+            logits,
+            temperature=1e-50,
+            top_k=1,
+            generator=torch.Generator(device=device).manual_seed(42),
+        )
+    assert set(result.tolist()) == {0, 1}
+    assert draw.call_args.args[0].dtype == torch.float32
+
+
+@pytest.mark.parametrize("values", [[0.0, torch.nan], [0.0, torch.inf], [-torch.inf] * 2])
+def test_benchmark_score_validation_rejects_invalid_logits(device, values):
+    with pytest.raises(RuntimeError, match="finite maximum"):
+        validate_model_scores(torch.tensor(values, device=device))
+
+
+def test_benchmark_score_validation_accepts_partially_masked_rows(device):
+    validate_model_scores(torch.tensor([[0.0, -torch.inf], [-torch.inf, -1.0]], device=device))
 
 
 @pytest.mark.parametrize(

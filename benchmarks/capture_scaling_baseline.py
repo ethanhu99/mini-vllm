@@ -7,11 +7,12 @@ import platform
 import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from importlib.metadata import version
 from itertools import pairwise
 from pathlib import Path
-from statistics import median, quantiles
+from statistics import median
 from threading import Barrier
 from time import monotonic, sleep
 from unittest.mock import patch
@@ -24,9 +25,11 @@ from api.server import app
 from benchmarks.capture_baseline import serve_api
 from benchmarks.capture_continuous_baseline import REFERENCE, post
 from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
+from benchmarks.results import p95
 from engine.config import EngineConfig
 from engine.continuous_engine import ContinuousInferenceEngine, GenerationHandle
 from engine.model_runner import ModelRunner
+from engine.sampling import validate_model_scores
 
 LENGTHS = (32, 256, 1024, 1792)
 CONCURRENCIES = (1, 2, 4, 8)
@@ -181,7 +184,7 @@ def summarize_rounds(rounds, *, tail=False):
         if values:
             summary[f"median_{name}"] = round(median(values), 3)
         if tail and len(values) > 1:
-            summary[f"p95_{name}"] = round(quantiles(values, n=100, method="inclusive")[94], 3)
+            summary[f"p95_{name}"] = round(p95(values), 3)
     return summary
 
 
@@ -214,17 +217,33 @@ def run_http(engine, prompts):
         patch.object(engine, "submit", new=observe_submit),
         patch.object(GenerationHandle, "publish", new=observe_publish),
     ):
-        device = engine.model_runner.device
+        runner = engine.model_runner
+        device = runner.device
+        sample_token = runner.sample_next_token
+
+        def check_then_sample(logits, *args, **kwargs):
+            validate_model_scores(logits)
+            return sample_token(logits, *args, **kwargs)
 
         def request(prompt, cap):
             return read_stream(base_url + "/stream", prompt, cap, submitted, published)
 
-        def run(plan, *, burst):
+        def run(plan, *, burst, warmup=False):
             nonlocal peak_live_tokens, peak_reserved_blocks
             peak_live_tokens = peak_reserved_blocks = 0
             start_stalls = engine.cache_capacity_stalls
             start_free = pool.free_blocks if pool is not None else 0
-            sample = timed_requests(device, clients, request, plan, burst=burst)
+            check = (
+                patch.object(runner, "sample_next_token", check_then_sample)
+                if warmup
+                else nullcontext()
+            )
+            with check:
+                sample = timed_requests(device, clients, request, plan, burst=burst)
+            if warmup:
+                for row in sample["requests"]:
+                    if "error" in row:
+                        raise RuntimeError(f"scaling warmup failed: {row['error']}")
             if pool is not None:
                 if pool.live_tokens or pool.reserved_blocks or pool.free_blocks != start_free:
                     raise RuntimeError("KV pool did not return to its starting occupancy")
@@ -241,7 +260,7 @@ def run_http(engine, prompts):
             for concurrency in CONCURRENCIES:
                 plan = [(0.0, prompts[length], SWEEP_OUTPUT_CAP)] * concurrency
                 for _ in range(SWEEP_WARMUPS):
-                    run(plan, burst=True)
+                    run(plan, burst=True, warmup=True)
                 rounds = [run(plan, burst=True) for _ in range(SWEEP_ROUNDS)]
                 for row in (r for round_ in rounds for r in round_["requests"] if "error" not in r):
                     if row["input_tokens"] != length:
@@ -261,7 +280,7 @@ def run_http(engine, prompts):
                 (index / rate, prompts[LENGTHS[index % len(LENGTHS)]], 12 if index % 2 == 0 else 32)
                 for index in range(ARRIVAL_REQUESTS)
             ]
-            run(workload[:ARRIVAL_WARMUP_REQUESTS], burst=False)
+            run(workload[:ARRIVAL_WARMUP_REQUESTS], burst=False, warmup=True)
             sample = run(workload, burst=False)
             sustained.append(
                 {

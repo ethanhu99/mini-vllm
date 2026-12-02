@@ -74,7 +74,7 @@ sequenceDiagram
 
 Requests in a baseline JSON microbatch share `max_tokens` and `temperature`. A request that arrives during a model call waits for the next model execution slot. Select this path with `MINI_VLLM_BACKEND=microbatch`. The `continuous` override uses the shared worker with per-request Transformers caches. The default `continuous-paged` backend uses the engine's KV block pool and temporary dense attention reads. [Runner](../engine/model_runner.py) · [Shared worker](../engine/continuous_engine.py)
 
-The microbatch backend cancels a stream on timeout or disconnect and releases its model slot after the in-flight iterator step ends. JSON disconnects signal cancellation, while an already running multi-request fixed batch finishes its model call. On shutdown, the worker rejects queued requests, waits for the active call, and exits.
+The microbatch backend cancels a stream on timeout or disconnect and releases its model slot after the in-flight iterator step ends. Fixed JSON batches check each request's cancellation signal between tokens. A cancelled row stops accumulating output while other rows can finish. On shutdown, the worker rejects queued requests, waits for the active call, and exits.
 
 ## Default request lifecycle
 

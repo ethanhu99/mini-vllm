@@ -46,23 +46,26 @@ def stream(url, prompt, max_tokens):
     usage = None
     fragments = []
     events = []
+    done = False
     with post(url, prompt, max_tokens) as response:
         for line in response:
             line = line.decode().rstrip("\r\n")
             if line.startswith("event: "):
                 events.append(line.removeprefix("event: "))
-            elif line.startswith("data: ") and events[-1] == "token":
+            elif line.startswith("data: ") and events and events[-1] == "token":
                 text = json.loads(line.removeprefix("data: "))["text"]
                 if text:
                     if first_text_at is None:
                         first_text_at = perf_counter()
                     fragments.append(text)
-            elif line.startswith("data: ") and events[-1] == "usage":
+            elif line.startswith("data: ") and events and events[-1] == "usage":
                 usage = json.loads(line.removeprefix("data: "))
+            elif line == "data: [DONE]" and events and events[-1] == "done":
+                done = True
     if (
-        first_text_at is None
-        or events[0] != "request"
-        or events[-1] != "done"
+        events[:1] != ["request"]
+        or events[-2:] != ["usage", "done"]
+        or not done
         or "error" in events
         or usage is None
     ):
@@ -124,9 +127,11 @@ def staggered(url, clients, fixtures, max_tokens, long_reference):
         raise RuntimeError("long request did not have the expected token count and overlap")
     return {
         "late_arrival_ms": round((late_started - long_started) * 1_000, 3),
-        "late_first_text_ms": round((first_text_at - late_started) * 1_000, 3),
+        "late_first_text_ms": (
+            None if first_text_at is None else round((first_text_at - late_started) * 1_000, 3)
+        ),
         "long_request_ms": round((long_done - long_started) * 1_000, 3),
-        "late_text_before_long_response": first_text_at < long_done,
+        "late_text_before_long_response": first_text_at is not None and first_text_at < long_done,
         "late_usage": late_usage,
         "long_finish_reason": response["finish_reason"],
     }
@@ -206,7 +211,8 @@ def main():
     for mode, samples in runs.items():
         late = samples["staggered"]
         for key in ("late_arrival_ms", "late_first_text_ms", "long_request_ms"):
-            summary[mode][f"median_{key}"] = round(median(sample[key] for sample in late), 3)
+            values = [sample[key] for sample in late if sample[key] is not None]
+            summary[mode][f"median_{key}"] = round(median(values), 3) if values else None
         summary[mode]["late_text_before_long_response_count"] = sum(
             sample["late_text_before_long_response"] for sample in late
         )

@@ -20,12 +20,14 @@ from urllib.request import Request, urlopen
 import torch
 import uvicorn
 from huggingface_hub import snapshot_download
+from transformers import LogitsProcessorList
 
 from api.server import app
 from benchmarks.gpu_memory import measure_gpu_memory, summarize_gpu_memory
 from engine.config import EngineConfig
 from engine.inference_engine import InferenceEngine
 from engine.model_runner import ModelRunner
+from engine.sampling import validate_model_scores
 
 MODEL_REVISION = "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
 MAX_NEW_TOKENS = 32
@@ -59,8 +61,12 @@ def capture_fixtures(runner: ModelRunner) -> dict:
         ]
 
     # Observe the actual generated tensors on a separate, untimed pass.
+    def check_scores(input_ids, scores):
+        validate_model_scores(scores)
+        return scores
+
     def observe_generate(**inputs):
-        output = original_generate(**inputs)
+        output = original_generate(**inputs, logits_processor=LogitsProcessorList([check_scores]))
         latest_call.update(input_ids=inputs["input_ids"], output=output)
         return output
 

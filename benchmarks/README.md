@@ -1,5 +1,7 @@
 # Benchmarks
 
+Greedy fixture capture and the scaling warmups validate model scores before recording timing samples. SSE readers accept successful streams with no visible text and omit those requests from first-text latency calculations. The latency summaries use inclusive interpolation for p95.
+
 Store benchmark scripts here. Report model, hardware, dtype, prompt/output lengths, concurrency, warmup policy, and measurements with every result. Keep generated result files out of version control unless they are summarized in documentation.
 
 ## GPU memory measurements

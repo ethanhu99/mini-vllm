@@ -6,6 +6,7 @@ import logging
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from inspect import signature
+from math import isfinite
 from threading import Event, Thread
 from time import perf_counter
 from uuid import uuid4
@@ -16,6 +17,8 @@ from torch.profiler import record_function
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    LogitsProcessor,
+    LogitsProcessorList,
     RepetitionPenaltyLogitsProcessor,
     StoppingCriteria,
     StoppingCriteriaList,
@@ -27,7 +30,7 @@ from cache.kv_cache import KVCache
 from engine.config import EngineConfig
 from engine.qwen_cache import QwenPagedCache
 from engine.request import FinishReason
-from engine.sampling import Sampler
+from engine.sampling import Sampler, scale_logits, validate_model_scores
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +89,53 @@ class _CancellationStoppingCriteria(StoppingCriteria):
 
     def __call__(self, input_ids, scores, **kwargs) -> bool:
         return self.cancellation_event.is_set()
+
+
+class _BatchCancellation(StoppingCriteria):
+    def __init__(self, events: Sequence[Event | None], prompt_width: int) -> None:
+        self.events = events
+        self.prompt_width = prompt_width
+        self.lengths: list[int | None] = [
+            0 if event is not None and event.is_set() else None for event in events
+        ]
+        self.mask: torch.Tensor | None = None
+
+    def __call__(self, input_ids, scores, **kwargs) -> bool | torch.Tensor:
+        changed = False
+        for row, event in enumerate(self.events):
+            if event is not None and self.lengths[row] is None and event.is_set():
+                self.lengths[row] = input_ids.shape[1] - self.prompt_width
+                changed = True
+        if changed or (self.mask is None and any(length is not None for length in self.lengths)):
+            self.mask = torch.tensor(
+                [length is not None for length in self.lengths],
+                dtype=torch.bool,
+                device=input_ids.device,
+            )
+        return self.mask if self.mask is not None else False
+
+
+class _StableTemperature(LogitsProcessor):
+    def __init__(self, temperature: float) -> None:
+        self.temperature = temperature
+
+    def __call__(self, input_ids: torch.Tensor, scores: torch.Tensor) -> torch.Tensor:
+        return scale_logits(scores, self.temperature).float()
+
+
+def _transformers_sampling(temperature: float) -> dict[str, object]:
+    if not isfinite(temperature) or temperature < 0:
+        raise ValueError("temperature must be finite and nonnegative")
+    if temperature == 0:
+        return {"do_sample": False}
+    if temperature < 1e-20:
+        # Transformers applies a custom processor before its sampling filters.
+        return {
+            "do_sample": True,
+            "temperature": 1.0,
+            "logits_processor": LogitsProcessorList([_StableTemperature(temperature)]),
+        }
+    return {"do_sample": True, "temperature": temperature}
 
 
 # Baseline only: streaming will consume the shared worker's per-request token events.
@@ -425,6 +475,7 @@ class ModelRunner:
             prompt_ids = list(prompt_token_ids)
             output_ids: list[int] = []
             for step in range(max_new_tokens):
+                validate_model_scores(logits)
                 token_id = self.sample_next_token(logits, prompt_ids + output_ids, temperature=0.0)
                 output_ids.append(token_id)
                 if token_id in eos_ids or step + 1 == max_new_tokens:
@@ -459,8 +510,7 @@ class ModelRunner:
             raise ValueError("prompt must contain at least one non-whitespace character")
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be at least 1")
-        if temperature < 0:
-            raise ValueError("temperature cannot be negative")
+        sampling = _transformers_sampling(temperature)
 
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
         prompt_tokens = inputs["input_ids"].shape[-1]
@@ -470,11 +520,9 @@ class ModelRunner:
             return GenerationResult("", prompt_tokens, 0, 0.0, "cancelled")
         generation_kwargs: dict[str, object] = {
             "max_new_tokens": max_new_tokens,
-            "do_sample": temperature > 0,
             "pad_token_id": self.tokenizer.eos_token_id,
+            **sampling,
         }
-        if temperature > 0:
-            generation_kwargs["temperature"] = temperature
         if cancellation_event is not None:
             generation_kwargs["stopping_criteria"] = StoppingCriteriaList(
                 [_CancellationStoppingCriteria(cancellation_event)]
@@ -502,14 +550,18 @@ class ModelRunner:
         *,
         max_new_tokens: int,
         temperature: float,
+        cancellation_events: Sequence[Event | None] | None = None,
     ) -> list[GenerationResult]:
         """Generate one compatible batch of prompts in a single model call."""
         if not prompts:
             return []
         if any(not prompt.strip() for prompt in prompts):
             raise ValueError("prompt must contain at least one non-whitespace character")
-        if max_new_tokens < 1 or temperature < 0:
+        if max_new_tokens < 1:
             raise ValueError("invalid generation parameters")
+        sampling = _transformers_sampling(temperature)
+        if cancellation_events is not None and len(cancellation_events) != len(prompts):
+            raise ValueError("batch cancellation events must match the prompts")
 
         padding_side = self.tokenizer.padding_side
         if self.tokenizer.pad_token_id is None:
@@ -522,6 +574,13 @@ class ModelRunner:
         prompt_lengths = inputs["attention_mask"].sum(dim=-1).tolist()
         if any(length + max_new_tokens > self.config.max_model_len for length in prompt_lengths):
             raise ValueError("prompt plus max_tokens exceeds max_model_len")
+        padded_length = inputs["input_ids"].shape[-1]
+        cancellation = None
+        if cancellation_events and any(event is not None for event in cancellation_events):
+            cancellation = _BatchCancellation(cancellation_events, padded_length)
+            if all(length == 0 for length in cancellation.lengths):
+                return [self._generation_result([], length, 0.0, True) for length in prompt_lengths]
+            sampling["stopping_criteria"] = StoppingCriteriaList([cancellation])
 
         self._synchronize()
         started = perf_counter()
@@ -532,17 +591,23 @@ class ModelRunner:
             outputs = self.model.generate(
                 **inputs,
                 max_new_tokens=max_new_tokens,
-                do_sample=temperature > 0,
-                **({"temperature": temperature} if temperature > 0 else {}),
                 pad_token_id=pad_token_id,
+                **sampling,
             )
         self._synchronize()
         elapsed = perf_counter() - started
-        padded_length = inputs["input_ids"].shape[-1]
+        cancelled_lengths = (
+            cancellation.lengths if cancellation is not None else [None] * len(prompts)
+        )
         return [
-            self._generation_result(generated_ids, prompt_length, elapsed)
-            for generated_ids, prompt_length in zip(
-                outputs[:, padded_length:].tolist(), prompt_lengths, strict=True
+            self._generation_result(
+                generated_ids[:length],
+                prompt_length,
+                elapsed,
+                length is not None and length < max_new_tokens,
+            )
+            for generated_ids, prompt_length, length in zip(
+                outputs[:, padded_length:].tolist(), prompt_lengths, cancelled_lengths, strict=True
             )
         ]
 
@@ -576,8 +641,7 @@ class ModelRunner:
             raise ValueError("prompt must contain at least one non-whitespace character")
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be at least 1")
-        if temperature < 0:
-            raise ValueError("temperature cannot be negative")
+        sampling = _transformers_sampling(temperature)
 
         inputs = self.tokenizer(prompt, return_tensors="pt").to(self.device)
         prompt_tokens = inputs["input_ids"].shape[-1]
@@ -591,12 +655,10 @@ class ModelRunner:
         generation_kwargs: dict[str, object] = {
             **inputs,
             "max_new_tokens": max_new_tokens,
-            "do_sample": temperature > 0,
             "pad_token_id": self.tokenizer.eos_token_id,
             "streamer": streamer,
+            **sampling,
         }
-        if temperature > 0:
-            generation_kwargs["temperature"] = temperature
         if cancellation_event is not None:
             generation_kwargs["stopping_criteria"] = StoppingCriteriaList(
                 [_CancellationStoppingCriteria(cancellation_event)]

@@ -141,6 +141,7 @@ class InferenceEngine:
                                 [item.request.prompt for item in active],
                                 max_new_tokens=active[0].request.max_tokens,
                                 temperature=active[0].request.temperature,
+                                cancellation_events=[item.cancellation_event for item in active],
                             )
                         except ValueError:
                             # Temporary: the shared worker will validate context before admission.

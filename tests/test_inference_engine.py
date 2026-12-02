@@ -1,6 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -130,6 +130,128 @@ def test_fixed_batch_counts_alternate_eos_but_ignores_padding(fake_backend, monk
         (4, "length"),
     ]
     assert all(result.text == "synthetic completion" for result in results)
+
+
+@pytest.mark.parametrize("cancel_both", [False, True])
+def test_fixed_batch_cancellation_stops_rows_and_excludes_padding(
+    fake_backend, monkeypatch, cancel_both
+):
+    model, _ = fake_backend
+    runner = build_engine().model_runner
+    events = (Event(), Event())
+
+    def generate(input_ids, **kwargs):
+        criterion = kwargs["stopping_criteria"][0]
+        assert criterion(input_ids, None) is False
+        ids = torch.cat((input_ids, torch.tensor([[4], [4]])), dim=-1)
+        events[0].set()
+        if cancel_both:
+            events[1].set()
+        stopped = criterion(ids, None)
+        assert stopped.tolist() == [True, cancel_both]
+        if stopped.all():
+            return ids
+        ids = torch.cat((ids, torch.tensor([[0], [5]])), dim=-1)
+        assert criterion(ids, None) is stopped
+        return ids
+
+    monkeypatch.setattr(model, "generate", generate)
+    results = runner.generate_batch(
+        ["test prompt"] * 2, max_new_tokens=4, temperature=0.0, cancellation_events=events
+    )
+    assert [(item.generated_tokens, item.finish_reason) for item in results] == [
+        (1, "cancelled"),
+        (1, "cancelled") if cancel_both else (2, "eos"),
+    ]
+
+
+@pytest.mark.parametrize("cancel_both", [False, True])
+def test_transformers_stops_cancelled_fixed_batch_peers(tiny_qwen, cancel_both):
+    runner = model_runner_module.ModelRunner(EngineConfig(device="cpu"))
+    tiny_qwen.generation_config.eos_token_id = 0
+    cancelled, peer = Event(), Event()
+    calls = []
+
+    def hold_eos(_model, _args, output):
+        calls.append(None)
+        output.logits.fill_(-10)
+        output.logits[..., 4] = 10
+        if len(calls) == 1:
+            cancelled.set()
+            if cancel_both:
+                peer.set()
+
+    hook = tiny_qwen.register_forward_hook(hold_eos)
+    try:
+        results = runner.generate_batch(
+            ["test prompt"] * 2,
+            max_new_tokens=4,
+            temperature=0.0,
+            cancellation_events=(cancelled, peer),
+        )
+    finally:
+        hook.remove()
+    assert len(calls) == (1 if cancel_both else 4)
+    assert [(item.generated_tokens, item.finish_reason) for item in results] == [
+        (1, "cancelled"),
+        (1, "cancelled") if cancel_both else (4, "length"),
+    ]
+    cancelled.set()
+    with patch.object(tiny_qwen, "generate", wraps=tiny_qwen.generate) as generate:
+        results = runner.generate_batch(
+            ["test prompt"] * 2,
+            max_new_tokens=4,
+            temperature=0.0,
+            cancellation_events=(cancelled, cancelled),
+        )
+        generate.assert_not_called()
+    assert all(item.finish_reason == "cancelled" and item.generated_tokens == 0 for item in results)
+
+
+def test_all_http_timeouts_stop_fixed_batch_and_unblock_next_request(fake_backend, monkeypatch):
+    model, _ = fake_backend
+    engine = InferenceEngine(EngineConfig(device="cpu", max_num_seqs=2, batch_wait_seconds=0.2))
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    generate = model.generate
+    stopped = Event()
+    barrier = Barrier(2, timeout=5)
+
+    def block_batch(input_ids, **kwargs):
+        if input_ids.size(0) == 1:
+            return generate(input_ids, **kwargs)
+        criterion = kwargs["stopping_criteria"][0]
+        assert all(event.wait(5) for event in criterion.events)
+        ids = torch.cat((input_ids, input_ids.new_full((2, 1), 4)), dim=-1)
+        assert criterion(ids, None).tolist() == [True, True]
+        stopped.set()
+        return ids
+
+    def request(client):
+        barrier.wait()
+        return client.post(
+            "/generate", json={"prompt": "test prompt", "max_tokens": 2, "timeout_seconds": 0.5}
+        )
+
+    monkeypatch.setattr(model, "generate", block_batch)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=2) as clients:
+        pending = [clients.submit(request, client) for _ in range(2)]
+        assert [job.result(timeout=5).status_code for job in pending] == [504, 504]
+        assert stopped.wait(5)
+        response = client.post("/generate", json={"prompt": "test prompt", "max_tokens": 2})
+        assert response.status_code == 200
+        assert response.json()["finish_reason"] == "eos"
+
+
+def test_microbatch_uses_stable_temperature_on_both_routes(tiny_qwen, monkeypatch):
+    engine = build_engine()
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    with TestClient(app) as client:
+        payload = {"prompt": "test prompt", "max_tokens": 2, "temperature": 1e-50}
+        reply = client.post("/generate", json=payload)
+        assert reply.status_code == 200
+        stream = client.post("/generate/stream", json=payload)
+        assert stream.status_code == 200
+        assert "event: done\ndata: [DONE]" in stream.text
 
 
 def test_microbatch_json_and_sse_report_same_eos_usage(fake_backend, monkeypatch):
@@ -277,6 +399,15 @@ def test_engine_passes_sampling_parameters(fake_backend):
 
     assert model.generation_args["do_sample"] is True
     assert model.generation_args["temperature"] == 0.7
+
+
+def test_greedy_reference_rejects_invalid_logits(fake_backend, monkeypatch):
+    runner = build_engine().model_runner
+    monkeypatch.setattr(
+        runner, "prefill", lambda *args, **kwargs: (torch.tensor([0.0, torch.nan]), None)
+    )
+    with pytest.raises(RuntimeError, match="finite maximum"):
+        runner.generate_greedy_token_ids([0], max_new_tokens=1)
 
 
 def test_engine_rejects_empty_prompt(fake_backend):
