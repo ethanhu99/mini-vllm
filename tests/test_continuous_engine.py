@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from fastapi.testclient import TestClient
 from starlette.datastructures import State
 
 from api.server import app
@@ -106,6 +107,41 @@ class AsgiPost:
     @property
     def body(self):
         return b"".join(message.get("body", b"") for message in self.messages)
+
+
+@pytest.mark.parametrize("path", ["/generate", "/generate/stream"])
+def test_unset_backend_starts_paged_worker_on_first_seeded_request(path, monkeypatch):
+    monkeypatch.delenv("MINI_VLLM_BACKEND", raising=False)
+    monkeypatch.setattr(app, "state", State({"engine": None}))
+    runner = FakeRunner()
+    pool = runner.kv_cache = KVCache(
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=1,
+        num_blocks=1,
+        dtype=torch.float32,
+        device="cpu",
+    )
+    monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: runner)
+    with TestClient(app) as client:
+        assert client.get("/health").status_code == 200
+        assert app.state.engine is None
+        response = client.post(
+            path, json={"prompt": "A", "max_tokens": 1, "temperature": 0.7, "seed": 0, "top_k": 1}
+        )
+        assert response.status_code == 200
+        engine = app.state.engine
+        assert isinstance(engine, ContinuousInferenceEngine)
+        assert engine.config.use_paged_kv_cache and engine.kv_cache is pool
+        if path.endswith("/stream"):
+            assert 'event: usage\ndata: {"input_tokens": 1, "output_tokens": 1, ' in response.text
+            assert response.text.endswith("event: done\ndata: [DONE]\n\n")
+        else:
+            assert response.json()["text"] == "a "
+            assert response.json()["finish_reason"] == "length"
+        assert pool.free_blocks == 1
+    assert app.state.engine is None
+    assert not engine._worker.is_alive()
 
 
 def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, monkeypatch):

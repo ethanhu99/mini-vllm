@@ -93,6 +93,29 @@ HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_decode_baseline benchmar
 
 `ModelRunner.decode_batch()` labels cache work with `decode_batch.pack_kv` and `decode_batch.unpack_kv`. On the same RTX 4080 and Qwen revision, an eight-step PyTorch CPU and CUDA profiler trace used four requests starting at the baseline prompt lengths of 6, 21, 26, and 93 tokens. The profiler attributed about **0.64 ms of CUDA kernel time to packing** and **0.83 ms to unpacking** per batch step, averaged over the trace. These ranges measure the temporary dense-cache conversion within the runner. The HTTP baseline above measures end-to-end request latency.
 
+## Paged decode attention
+
+The RTX 4080 capture used the pinned FP16 Qwen revision, PyTorch 2.15.0+cu132, and Transformers 5.24.1. Each case ran eight requests with identical prompt IDs and a fixed 15-step token replay across modes. The table reports median milliseconds per batch step over seven warmed rounds. Timing excludes prefill and sampling. A separate profiler run records the dispatched SDPA operators.
+
+| Prompt lengths | Dense math SDPA | Dense automatic SDPA | Paged automatic SDPA before | Paged automatic SDPA after | Paged math SDPA after | Automatic SDPA dispatch |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 32 × 8 | 32.38 | 25.69 | 30.06 | 20.79 | 25.93 | FlashAttention |
+| 1,792 × 8 | 54.51 | 32.89 | 40.18 | 27.56 | 46.68 | FlashAttention |
+| 32, 256, 1,024, 1,792 × 2 each | 45.63 | 41.16 | 38.86 | 27.80 | 32.74 | Memory-efficient attention |
+
+The new gather issues one index selection each for keys and values per layer. In the two-step trace, `aten::index_select` calls fell from 898 to 114, including two calls outside the gather. The optimized gather accounted for 0.10–0.82 ms of profiled device time per batch step under automatic SDPA. Peak allocated memory for mixed lengths was 3.338 GiB in both paged captures and 4.039 GiB with the dense cache. Automatic SDPA and forced math SDPA reproduced all 128 saved greedy tokens in both cache modes. Transformers eager attention returned non-finite FP16 logits on the first saved fixture, so the benchmark uses PyTorch's math SDPA as the correctness and timing reference.
+
+Run both cache modes from the repository root with the pinned model cached locally.
+
+```bash
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_attention benchmarks/results/attention-paged.json --cache paged
+HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_attention benchmarks/results/attention-dense.json --cache dense
+```
+
+The before capture used the same script with the engine and cache modules from commit `b36fa6f` on `PYTHONPATH`. The JSON preserves the individual samples, peak allocator usage, profiler events, parity results, and cache source hashes.
+
+The follow-up paged HTTP replay matched the previous paged capture's output token IDs for all 276 timed requests and recovered all 1,024 blocks after every round. Compared with that earlier capture, median throughput at eight concurrent 32-token prompts went from 162.5 to 176.5 output tokens/s and at 1,792 tokens from 98.3 to 102.4. At 12 offered requests/s, p95 engine time to first token went from 2.14 to 2.02 seconds. The 4 requests/s trial had similar throughput and p95 time to first token went from 97 to 110 ms. The sustained cases have one timed trial per rate.
+
 ## Context scaling, sustained arrivals, and prefill
 
 This capture uses the opt-in continuous worker and its dense Transformers KV caches on the RTX 4080. All three workloads share the pinned FP16 Qwen model and exact 32-, 256-, 1,024-, and 1,792-token prompts. The [raw capture](qwen-rtx4080-scaling-baseline.json) stores the prompt text, workload settings, and samples for comparison with the future GPU block pool.

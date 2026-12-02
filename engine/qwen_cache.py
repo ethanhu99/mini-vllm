@@ -16,8 +16,8 @@ class QwenPagedCache(DynamicCache):
         super().__init__()
         self.pool = pool
         self.request_ids = request_ids
-        self.lengths = lengths
         self.width = max(lengths)
+        self._batch_slots: torch.Tensor | None = None
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
         return self.width
@@ -53,14 +53,8 @@ class QwenPagedCache(DynamicCache):
                 keys, values = self.pool.gather_layer(self.request_ids[0], layer_idx)
                 return keys.transpose(0, 1).unsqueeze(0), values.transpose(0, 1).unsqueeze(0)
 
-            batch, heads, query_length, head_dim = key_states.shape
-            shape = (batch, heads, self.width + query_length, head_dim)
-            keys, values = key_states.new_zeros(shape), value_states.new_zeros(shape)
-            for row, (request_id, length) in enumerate(
-                zip(self.request_ids, self.lengths, strict=True)
-            ):
-                row_keys, row_values = self.pool.gather_layer(request_id, layer_idx)
-                start = self.width - length
-                keys[row, :, start:] = row_keys.transpose(0, 1)
-                values[row, :, start:] = row_values.transpose(0, 1)
-            return keys, values
+            if self._batch_slots is None:
+                self._batch_slots = self.pool.batch_gather_slots(
+                    self.request_ids, key_states.size(2)
+                )
+            return self.pool.gather_layer_batch(layer_idx, self._batch_slots)

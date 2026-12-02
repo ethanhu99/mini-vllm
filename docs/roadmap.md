@@ -94,7 +94,7 @@ flowchart LR
 4. Use a fake runner and synchronization events for the defining regression test. Fill both slots with A and B. Submit C after decoding begins. Finish B early, then prove C is admitted and produces a token while A is still decoding. Repeat with an SSE request sharing the same worker, different token limits, cancellation in both queue and decode, and a simulated runner failure. Verify each result stays attached to its request ID.
 5. Select the step runner through an internal configuration setting during development. Switch the default API backend after the cache and sampling milestones pass, including parity for greedy requests and support for the existing positive-temperature requests.
 
-`MINI_VLLM_BACKEND=continuous` now enables the shared worker for both routes. The slot-refill regression observes a late SSE request emitting text while a longer JSON request is still active. Qwen on the RTX 4080 reproduced the saved greedy tokens over both routes. The GPU block pool is the next step before the default backend cutover. [Shared worker tests](../tests/test_continuous_engine.py)
+Both routes use the shared worker with engine-managed GPU blocks by default. The slot-refill regression observes a late SSE request emitting text while a longer JSON request is still active. The `continuous` and `microbatch` overrides remain available for benchmark comparisons. [Shared worker tests](../tests/test_continuous_engine.py) · [Backend selection](../README.md#backend-selection)
 
 **Done when** traces show mid-generation slot refill and a single shared worker serves both API modes. A real-GPU test with mixed lengths matches the greedy reference on the fixed fixtures.
 
@@ -121,7 +121,9 @@ The initial FP16 Qwen sizing target on the RTX 4080 is 448 MiB for 1,024 blocks.
 
 Step 1 is implemented on both continuous backends. JSON and SSE requests can override top-k and top-p and seed their own random generator. Temperature zero stays greedy, and omitted filters inherit the model's generation defaults. [Sampler](../engine/sampling.py) · [Request schema](../api/schemas.py)
 
-Step 2 counts sampled EOS toward the output budget, omits it from text, and gives it precedence when it lands at the token limit. JSON, the SSE usage event, and the scaling benchmark report the same counts and finish reason. [API contract](../README.md#continuous-batching-in-development) · [Benchmark capture](../benchmarks/capture_scaling_baseline.py)
+Step 2 counts sampled EOS toward the output budget, omits it from text, and gives it precedence when it lands at the token limit. JSON, the SSE usage event, and the scaling benchmark report the same counts and finish reason. [API contract](../README.md#backend-selection) · [Benchmark capture](../benchmarks/capture_scaling_baseline.py)
+
+Step 3 verified filter boundaries, invalid inputs on both routes, seeded sampling with fixed scores, and mixed sampling settings and output budgets in one active paged batch. Early EOS released the request's slot and KV blocks while a greedy peer kept decoding. On the RTX 4080, both continuous backends matched all saved greedy token IDs over JSON and SSE, and omitted sampling filters matched the model's explicit defaults. [Mixed-request regression](../tests/test_inference_engine.py)
 
 **Done when** requests with different output budgets and sampling options can decode together, and early completion returns their slots and blocks.
 
@@ -134,6 +136,8 @@ Step 2 counts sampled EOS toward the output budget, omits it from text, and give
 The first paged-decode profile in step 1 replayed eight FP16 Qwen requests on the RTX 4080. Caching the physical slot indices at reservation reduced CUDA stream synchronizations from 451 to 3 per batch step. Median decode time across seven timed rounds fell from 70.9 to 31.1 ms at 32 prompt tokens and from 85.4 to 34.9 ms at 1,792 prompt tokens. The trace showed PyTorch SDPA using its FlashAttention kernel for these equal-length batches. The next optimization is to batch the per-layer history gathers and verify mixed-length token parity. [Slot indexing](../cache/kv_cache.py)
 
 Compared with the previous loopback capture, the optimized paged backend raised throughput from 68.1 to 162.5 tokens/s for eight 32-token prompts and from 59.2 to 98.3 tokens/s for eight 1,792-token prompts. At 12 requests/s, p95 time to first token fell from 7.80 to 2.14 seconds. All 276 timed requests matched the dense reference token IDs and returned all cache blocks at the end of each round.
+
+Step 2 builds one right-aligned index tensor per paged decode batch and reuses it across all Qwen layers. On the RTX 4080, automatic SDPA used FlashAttention for equal-length batches and memory-efficient attention for mixed lengths. Both automatic and forced math SDPA preserved the 128 saved greedy tokens. The median for eight mixed-length requests fell from 38.86 to 27.80 ms per decode step, and the optimized trace attributed less than 1 ms per step to the gather on all three workloads. Direct block-table attention remains an extension. [Attention benchmark](../benchmarks/README.md#paged-decode-attention)
 
 **Done when** at least one optimization has a controlled before-and-after result and the report explains which workload benefited and what changed in latency or memory.
 

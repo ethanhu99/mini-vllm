@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
@@ -155,6 +156,30 @@ class KVCache:
         end = self._blocks.num_tokens(request_id) + self._pending[request_id].get(layer, 0)
         slots = self._slot_indices(request_id, 0, end)
         return self._keys[layer].index_select(0, slots), self._values[layer].index_select(0, slots)
+
+    def batch_gather_slots(self, request_ids: Sequence[str], num_new_tokens: int) -> torch.Tensor:
+        """Build right-aligned gather indices shared by all layers of one forward."""
+        ends = [self._blocks.append_end(request_id, num_new_tokens) for request_id in request_ids]
+        width = max(ends)
+        rows = []
+        for request_id, end in zip(request_ids, ends, strict=True):
+            slots = self._slot_indices(request_id, 0, end)
+            if end < width:
+                # Attention masks these slots. Reuse a valid slot from the same row as padding.
+                slots = torch.cat((slots[:1].expand(width - end), slots))
+            rows.append(slots)
+        return torch.stack(rows)
+
+    def gather_layer_batch(
+        self, layer: int, batch_slots: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather one layer's staged histories as [batch, KV heads, sequence, head dim]."""
+        self._check_layer(layer)
+        slots = batch_slots.flatten()
+        shape = (*batch_slots.shape, *self._keys.shape[-2:])
+        keys = self._keys[layer].index_select(0, slots).view(shape).transpose(1, 2)
+        values = self._values[layer].index_select(0, slots).view(shape).transpose(1, 2)
+        return keys, values
 
     def release(self, request_id: str) -> None:
         self._pending.pop(request_id, None)

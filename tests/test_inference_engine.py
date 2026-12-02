@@ -1,4 +1,5 @@
 from copy import copy
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,8 +11,10 @@ from transformers import Qwen2Config, Qwen2ForCausalLM
 
 import engine.model_runner as model_runner_module
 from api.server import app
+from engine import continuous_engine
 from engine.config import EngineConfig
 from engine.inference_engine import InferenceEngine
+from engine.request import InferenceRequest
 
 
 class FakeBatch(dict):
@@ -345,3 +348,98 @@ def test_runner_uses_model_filter_defaults_when_omitted(fake_backend):
 
     with pytest.raises(ValueError, match="top_p"):
         runner.sample_next_token(torch.tensor([0.0, 1.0, 2.0]), [0], 0.0, top_p=0.0)
+
+
+def test_paged_mixed_sampling_reuses_slot_and_block_after_early_eos(tiny_qwen, monkeypatch):
+    tiny_qwen.generation_config.eos_token_id = 0
+    # Two 16-token blocks for the tiny two-layer model with two 8-wide KV heads.
+    config = EngineConfig(
+        device="cpu",
+        use_paged_kv_cache=True,
+        kv_cache_budget_bytes=8192,
+        max_num_seqs=2,
+        max_model_len=16,
+    )
+    runner = model_runner_module.ModelRunner(config)
+    pool = runner.kv_cache
+    assert pool is not None and pool.free_blocks == 2
+
+    prompts = {"greedy": [1, 2], "early": [2, 3, 4], "late": [3, 4]}
+
+    class Tokenizer:
+        def __call__(self, prompt):
+            return SimpleNamespace(input_ids=prompts[prompt])
+
+        def decode(self, ids, *, skip_special_tokens):
+            return " ".join(map(str, ids))
+
+    monkeypatch.setattr(runner, "tokenizer", Tokenizer())
+    sample = runner.sample_next_token
+
+    def sample_fixed_logits(logits, history, temperature, **options):
+        # Keep Qwen forwards and KV writes real. Fixed logits make EOS and the allowed
+        # token set deterministic while the worker uses the actual request-local sampler.
+        scores = torch.full_like(logits, -torch.inf)
+        if history[0] == 1:
+            scores[8:10] = torch.tensor([2.0, 1.0])
+        elif history[0] == 2 and len(history) > 3:
+            scores[0] = 1.0
+        elif history[0] == 2:
+            scores[10:13] = torch.tensor([2.0, 1.8, 1.6])
+        else:
+            scores[12:14] = torch.tensor([2.0, 1.0])
+        return sample(scores, history, temperature, **options)
+
+    monkeypatch.setattr(runner, "sample_next_token", sample_fixed_logits)
+    decode = runner.decode_batch
+    first_joint, allow_first, next_joint, allow_next = (Event() for _ in range(4))
+
+    def observe_decode(batch):
+        request_ids = tuple(state.request_id for state, _ in batch)
+        if request_ids == ("greedy", "early"):
+            first_joint.set()
+            assert allow_first.wait(5)
+        if request_ids == ("greedy", "late"):
+            next_joint.set()
+            assert allow_next.wait(5)
+        return decode(batch)
+
+    monkeypatch.setattr(runner, "decode_batch", observe_decode)
+    monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: runner)
+    engine = continuous_engine.ContinuousInferenceEngine(config)
+
+    def submit(name, **options):
+        return engine.submit(InferenceRequest(request_id=name, prompt=name, **options), Event())
+
+    try:
+        with engine._condition:
+            greedy = submit("greedy", max_tokens=7)
+            early = submit("early", max_tokens=4, temperature=0.8, top_k=2, top_p=0.9, seed=11)
+        assert first_joint.wait(5)
+        assert pool.reserved_blocks == 2
+        late = submit("late", max_tokens=3, temperature=0.6, top_k=1, top_p=1.0, seed=22)
+        assert not late.result.done() and late.request.decode_state is None
+        allow_first.set()
+
+        assert next_joint.wait(5)
+        ended = early.result.result(timeout=5)
+        assert ended.finish_reason == "eos" and ended.generated_tokens == 2
+        assert early.request.output_token_ids[0] in (10, 11)
+        assert early.request.output_token_ids[1] == 0
+        assert ended.text == str(early.request.output_token_ids[0])
+        assert early.request.decode_state is None
+        assert not greedy.result.done()
+        assert late.request.output_token_ids == [12]
+        assert pool.free_blocks == 0
+        allow_next.set()
+
+        for handle, expected in ((greedy, [8] * 7), (late, [12] * 3)):
+            result = handle.result.result(timeout=5)
+            assert result.finish_reason == "length" and result.generated_tokens == len(expected)
+            assert handle.request.output_token_ids == expected
+        assert pool.free_blocks == 2
+        assert pool.live_tokens == pool.reserved_blocks == 0
+    finally:
+        allow_first.set()
+        allow_next.set()
+        engine.close()

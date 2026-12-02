@@ -1,8 +1,8 @@
 # Architecture and module responsibilities
 
-## Baseline and planned architecture
+## Baseline and default architecture
 
-The baseline is the serving path measured in the [RTX 4080 capture](../benchmarks/qwen-rtx4080-baseline.json). The planned design is the target after continuous batching, GPU KV storage, and per-request sampling are integrated. [Implementation roadmap](roadmap.md)
+The baseline is the serving path measured in the [RTX 4080 capture](../benchmarks/qwen-rtx4080-baseline.json). The default backend uses continuous batching, GPU KV storage, and per-request sampling. [Implementation roadmap](roadmap.md)
 
 ```mermaid
 %%{init: {"flowchart": {"nodeSpacing": 26, "rankSpacing": 28, "padding": 10}}}%%
@@ -16,7 +16,7 @@ flowchart TB
         BAPI --> BQueue --> BRunner --> BHF
     end
 
-    subgraph Target["Planned serving path"]
+    subgraph Target["Default serving path"]
         direction LR
         FAPI["JSON and SSE routes"]
         FQueue["One bounded queue"]
@@ -31,7 +31,7 @@ flowchart TB
     Baseline ~~~ Target
 ```
 
-Transformers loads Qwen and its tokenizer in the baseline. The planned engine owns generation, cache storage, and token selection while retaining Transformers for model and tokenizer support and as a benchmark reference.
+Transformers loads Qwen and its tokenizer in both paths. The default engine owns generation, cache storage, and token selection.
 
 ## Baseline request lifecycle
 
@@ -72,9 +72,9 @@ sequenceDiagram
     end
 ```
 
-Requests in a baseline JSON microbatch share `max_tokens` and `temperature`. A request that arrives during a model call waits for the next model execution slot. The default backend follows the baseline flow above. `MINI_VLLM_BACKEND=continuous` enables the shared worker with per-request Transformers caches. `MINI_VLLM_BACKEND=continuous-paged` enables the shared worker with the engine's KV block pool and temporary dense attention reads. [Runner](../engine/model_runner.py) · [Shared worker](../engine/continuous_engine.py)
+Requests in a baseline JSON microbatch share `max_tokens` and `temperature`. A request that arrives during a model call waits for the next model execution slot. Select this path with `MINI_VLLM_BACKEND=microbatch`. The `continuous` override uses the shared worker with per-request Transformers caches. The default `continuous-paged` backend uses the engine's KV block pool and temporary dense attention reads. [Runner](../engine/model_runner.py) · [Shared worker](../engine/continuous_engine.py)
 
-## Planned request lifecycle
+## Default request lifecycle
 
 ```mermaid
 %%{init: {"sequence": {"wrap": true, "width": 100, "actorMargin": 36, "messageMargin": 24, "mirrorActors": false}}}%%

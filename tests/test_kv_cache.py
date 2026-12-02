@@ -127,3 +127,28 @@ def test_gather_preserves_order_across_fragmented_blocks_and_reuse(device):
     cache.release("reuse")
     assert cache.live_tokens == cache.reserved_blocks == 0
     assert cache.free_blocks == 4
+
+
+def test_batched_gather_right_aligns_fragmented_histories_with_staged_tokens(device):
+    cache = make_cache(device, num_blocks=3)
+    cache.reserve("temporary", 4)
+    cache.reserve("short", 4)
+    cache.release("temporary")
+    cache.reserve("long", 8)
+    short = torch.full((2, 2, 3), -7.0, device=device)
+    long = torch.arange(30, dtype=torch.float32, device=device).reshape(5, 2, 3)
+    histories = {"short": short, "long": long}
+    for request_id, history in histories.items():
+        for layer in range(2):
+            cache.append_layer(request_id, layer, history[:-1] + layer, -history[:-1])
+        cache.commit(request_id)
+
+    slots = cache.batch_gather_slots(("short", "long"), 1)
+    for layer in range(2):
+        for request_id, history in histories.items():
+            cache.append_layer(request_id, layer, history[-1:] + layer, -history[-1:])
+        keys, values = cache.gather_layer_batch(layer, slots)
+        short_padded = short[[0, 0, 0, 0, 1]]
+        expected = torch.stack((short_padded, long)).transpose(1, 2)
+        torch.testing.assert_close(keys, expected + layer)
+        torch.testing.assert_close(values, -expected)

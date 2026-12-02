@@ -37,6 +37,19 @@ def test_top_p_is_applied_after_top_k():
     assert set(unfiltered.tolist()) == {0, 1, 2}
 
 
+def test_top_k_and_top_p_at_filter_boundaries():
+    logits = torch.tensor([[2.0, 1.0, 0.0]]).repeat(16, 1)
+    sampler = Sampler()
+
+    def sample(**filters):
+        generator = torch.Generator().manual_seed(42)
+        return sampler.sample(logits, 1.0, generator=generator, **filters)
+
+    assert torch.equal(sample(top_k=0, top_p=1.0), sample(top_k=100))
+    assert sample(top_k=1).tolist() == [0] * 16
+    assert sample(top_p=1e-12).tolist() == [0] * 16
+
+
 def test_small_positive_temperature_keeps_maximum_logits_valid(device):
     logits = torch.tensor([0.0, 1.0, 0.5], device=device)
     assert Sampler().sample(logits, temperature=1e-300).item() == 1

@@ -32,6 +32,7 @@ from monitoring.metrics import Metrics
 router = APIRouter()
 _engine_lock = Lock()
 logger = logging.getLogger(__name__)
+_DEFAULT_BACKEND = "continuous-paged"
 _BACKENDS = {
     "microbatch": InferenceEngine,
     "continuous": ContinuousInferenceEngine,
@@ -53,7 +54,7 @@ def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
         if getattr(app.state, "closing", False):
             raise RuntimeError("application is shutting down")
         if app.state.engine is None:
-            backend = getenv("MINI_VLLM_BACKEND", "microbatch")
+            backend = getenv("MINI_VLLM_BACKEND", _DEFAULT_BACKEND)
             config = EngineConfig(use_paged_kv_cache=backend == "continuous-paged")
             app.state.engine = _BACKENDS[backend](config)
         return app.state.engine
@@ -98,7 +99,7 @@ def _validate_sampling_backend(app, payload: GenerateRequest) -> None:
         return
     engine = app.state.engine
     if engine is None:
-        backend = _BACKENDS.get(getenv("MINI_VLLM_BACKEND", "microbatch"))
+        backend = _BACKENDS.get(getenv("MINI_VLLM_BACKEND", _DEFAULT_BACKEND))
         continuous = backend is ContinuousInferenceEngine
     else:
         continuous = isinstance(engine, ContinuousInferenceEngine)
