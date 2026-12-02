@@ -198,7 +198,8 @@ def main():
                         runs[mode]["simultaneous"].append(group)
                         runs[mode]["staggered"].append(late)
     finally:
-        engines["continuous"].close()
+        for engine in engines.values():
+            engine.close()
         app.state.engine = None
 
     summary = summarize({mode: samples["simultaneous"] for mode, samples in runs.items()})

@@ -129,6 +129,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--cache", choices=("dense", "paged"), required=True)
+    parser.add_argument(
+        "--probe-eager", action="store_true", help="also record the legacy eager FP16 parity check"
+    )
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
@@ -179,7 +182,8 @@ def main():
         "saved_fixture_parity": {},
         "cases": {},
     }
-    for attention in ("eager", *ATTENTION):
+    parity_modes = ("eager", *ATTENTION) if args.probe_eager else ATTENTION
+    for attention in parity_modes:
         implementation = "eager" if attention == "eager" else "sdpa"
         runner.model.set_attn_implementation(implementation)
         if runner.model.config._attn_implementation != implementation:
@@ -188,8 +192,8 @@ def main():
             parity = check_parity(runner, fixtures)
         result["saved_fixture_parity"][attention] = parity
         print(attention, parity, flush=True)
-        if attention == "sdpa" and "error" in parity:
-            raise RuntimeError(parity["error"])
+        if attention in ATTENTION and "error" in parity:
+            raise RuntimeError(f"{attention}: {parity['error']}")
 
     for name, lengths in cases.items():
         batch = [prompts[length] for length in lengths]

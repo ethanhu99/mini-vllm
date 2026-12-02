@@ -5,7 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from api.routes import close_continuous_worker, router
+from api.routes import close_engine, router
 
 
 @asynccontextmanager
@@ -15,7 +15,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         app.state.closing = True
-        await to_thread(close_continuous_worker, app)
+        await to_thread(close_engine, app)
 
 
 app = FastAPI(title="MiniVLLM", version="0.1.0", lifespan=lifespan)

@@ -1,5 +1,6 @@
 """High-level interface for the initial single-request inference path."""
 
+import logging
 from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import Future
@@ -11,6 +12,8 @@ from engine.config import EngineConfig
 from engine.model_runner import GenerationResult, GenerationUsage, ModelRunner
 from engine.request import InferenceRequest
 from engine.scheduler import Scheduler
+
+logger = logging.getLogger(__name__)
 
 
 # Temporary: this queue item serves only the fixed JSON microbatch worker.
@@ -30,6 +33,7 @@ class InferenceEngine:
         # Temporary: serialize fixed batches and the separate streaming path on the model.
         self._execution_lock = Lock()
         self._queue_condition = Condition()
+        self._closing = Event()
         self._pending: deque[_PendingGeneration] = deque()
         self.scheduler = Scheduler(self.config.max_num_seqs)
         # Temporary: the shared worker will advance the active requests one token at a time.
@@ -59,25 +63,41 @@ class InferenceEngine:
         )
         pending = _PendingGeneration(request, cancellation_event)
         with self._queue_condition:
+            if self._closing.is_set():
+                raise RuntimeError("microbatch worker closed")
             self._pending.append(pending)
             self._queue_condition.notify()
         return pending.future.result()
+
+    def close(self) -> None:
+        """Reject queued work and wait for any running fixed batch to finish."""
+        with self._queue_condition:
+            self._closing.set()
+            while self._pending:
+                item = self._pending.popleft()
+                item.request.fail()
+                item.future.set_exception(RuntimeError("microbatch worker closed"))
+            self._queue_condition.notify_all()
+        self._batch_thread.join()
 
     # Temporary: group compatible arrivals and run each group to completion.
     # Continuous batching admits queued requests between decode steps.
     def _batch_loop(self) -> None:
         while True:
             with self._queue_condition:
-                while not self._pending:
-                    self._queue_condition.wait()
+                self._queue_condition.wait_for(lambda: self._pending or self._closing.is_set())
+                if self._closing.is_set():
+                    return
                 first = self._pending[0]
                 key = (first.request.max_tokens, first.request.temperature)
                 deadline = monotonic() + self.config.batch_wait_seconds
-                while len(self._pending) < self.config.max_num_seqs:
+                while len(self._pending) < self.config.max_num_seqs and not self._closing.is_set():
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         break
                     self._queue_condition.wait(remaining)
+                if self._closing.is_set():
+                    return
                 batch: list[_PendingGeneration] = []
                 deferred: deque[_PendingGeneration] = deque()
                 while self._pending and len(batch) < self.config.max_num_seqs:
@@ -137,7 +157,9 @@ class InferenceEngine:
                                     ))
                                 except ValueError as exc:
                                     results.append(exc)
-                for item, result in zip(active, results):
+                if len(results) != len(active):
+                    raise RuntimeError("fixed generation batch returned the wrong number of results")
+                for item, result in zip(active, results, strict=True):
                     if isinstance(result, BaseException):
                         self.scheduler.fail(item.request.request_id)
                         if not item.future.done():
@@ -147,6 +169,7 @@ class InferenceEngine:
                         if not item.future.cancelled():
                             item.future.set_result(result)
             except BaseException as exc:
+                logger.exception("Fixed generation batch failed")
                 for item in active:
                     if item.request.status.name == "RUNNING":
                         self.scheduler.fail(item.request.request_id)
@@ -165,7 +188,17 @@ class InferenceEngine:
     ) -> Generator[str, None, GenerationUsage]:
         """Yield text fragments while holding the single model execution slot."""
         # Temporary: streaming bypasses batch admission and holds the model for the entire stream.
-        with self._execution_lock:
+        if cancellation_event is None:
+            self._execution_lock.acquire()
+        else:
+            while not cancellation_event.is_set():
+                if self._execution_lock.acquire(timeout=0.05):
+                    break
+            else:
+                return GenerationUsage(0, 0, "cancelled")
+        try:
+            if self._closing.is_set():
+                raise RuntimeError("microbatch worker closed")
             return (
                 yield from self.model_runner.stream(
                     prompt,
@@ -176,6 +209,8 @@ class InferenceEngine:
                     input_token_callback=input_token_callback,
                 )
             )
+        finally:
+            self._execution_lock.release()
 
 
 LLMEngine = InferenceEngine

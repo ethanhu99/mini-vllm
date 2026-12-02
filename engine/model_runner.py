@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass
 from inspect import signature
@@ -27,6 +28,8 @@ from engine.config import EngineConfig
 from engine.qwen_cache import QwenPagedCache
 from engine.request import FinishReason
 from engine.sampling import Sampler
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -606,8 +609,10 @@ class ModelRunner:
                 with torch.inference_mode():
                     self.model.generate(**generation_kwargs)
             except BaseException as exc:
+                logger.exception("Transformers streaming generation failed")
                 errors.append(exc)
-                streamer.end()
+                # A tokenizer failure can also make end() fail. Signal the waiting consumer directly.
+                streamer.on_finalized_text("", stream_end=True)
 
         worker = Thread(target=generate_in_thread, daemon=True)
         worker.start()

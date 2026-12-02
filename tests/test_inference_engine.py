@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from threading import Event
 from types import SimpleNamespace
@@ -144,6 +145,110 @@ def test_microbatch_json_and_sse_report_same_eos_usage(fake_backend, monkeypatch
         'event: usage\ndata: {"input_tokens": 3, "output_tokens": 2, "finish_reason": "eos"}\n\n'
         "event: done\ndata: [DONE]\n\n"
     )
+
+
+def test_microbatch_sse_timeout_leaves_model_available(fake_backend, monkeypatch):
+    model, _ = fake_backend
+    engine = build_engine()
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    generate = model.generate
+    started, stopped = Event(), Event()
+
+    def block_stream(input_ids, **kwargs):
+        if kwargs.get("streamer") is not None:
+            started.set()
+            assert kwargs["stopping_criteria"][0].cancellation_event.wait(5)
+            stopped.set()
+        return generate(input_ids, **kwargs)
+
+    monkeypatch.setattr(model, "generate", block_stream)
+    with TestClient(app) as client:
+        payload = {"prompt": "test prompt", "max_tokens": 2, "timeout_seconds": 0.25}
+        response = client.post("/generate/stream", json=payload)
+        assert started.is_set() and stopped.is_set()
+        assert 'event: error\ndata: {"detail":"generation timed out"}' in response.text
+        assert "event: usage" not in response.text
+        assert client.post("/generate", json=payload).status_code == 200
+    assert app.state.engine is None
+    assert not engine._batch_thread.is_alive()
+
+
+def test_microbatch_sse_tokenizer_error_wakes_the_consumer(fake_backend, monkeypatch):
+    engine = build_engine()
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+
+    def fail_decode(*args, **kwargs):
+        raise ValueError("simulated decode failure")
+
+    monkeypatch.setattr(engine.model_runner.tokenizer, "decode", fail_decode)
+    with TestClient(app) as client:
+        response = client.post(
+            "/generate/stream",
+            json={"prompt": "test prompt", "max_tokens": 2, "timeout_seconds": 1},
+        )
+    assert 'event: error\ndata: {"detail":"inference failed"}' in response.text
+    assert "event: done" not in response.text
+
+
+def test_microbatch_sse_times_out_while_waiting_for_model(fake_backend, monkeypatch):
+    model, _ = fake_backend
+    engine = build_engine()
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+    generate = model.generate
+    entered, release = Event(), Event()
+
+    def block_generate(input_ids, **kwargs):
+        assert kwargs.get("streamer") is None
+        entered.set()
+        assert release.wait(5)
+        return generate(input_ids, **kwargs)
+
+    monkeypatch.setattr(model, "generate", block_generate)
+    with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as threads:
+        running = threads.submit(engine.generate, "test prompt")
+        try:
+            assert entered.wait(5)
+            response = client.post(
+                "/generate/stream",
+                json={"prompt": "test prompt", "timeout_seconds": 0.1},
+            )
+            assert 'event: error\ndata: {"detail":"generation timed out"}' in response.text
+            assert not running.done()
+        finally:
+            release.set()
+        assert running.result(timeout=5).text == "synthetic completion"
+
+
+def test_microbatch_close_settles_queued_requests(fake_backend, monkeypatch):
+    model, _ = fake_backend
+    engine = build_engine()
+    generate = model.generate
+    entered, release = Event(), Event()
+
+    def block_generate(input_ids, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return generate(input_ids, **kwargs)
+
+    monkeypatch.setattr(model, "generate", block_generate)
+    with ThreadPoolExecutor(max_workers=3) as threads:
+        try:
+            running = threads.submit(engine.generate, "test prompt")
+            assert entered.wait(5)
+            queued = threads.submit(engine.generate, "test prompt")
+            with engine._queue_condition:
+                assert engine._queue_condition.wait_for(lambda: engine._pending, timeout=5)
+            closed = threads.submit(engine.close)
+            with pytest.raises(RuntimeError, match="microbatch worker closed"):
+                queued.result(timeout=5)
+            assert not closed.done()
+        finally:
+            release.set()
+        assert running.result(timeout=5).text == "synthetic completion"
+        closed.result(timeout=5)
+    assert not engine._batch_thread.is_alive()
+    with pytest.raises(RuntimeError, match="microbatch worker closed"):
+        engine.generate("test prompt")
 
 
 def test_engine_loads_backend_and_generates_completion(fake_backend):

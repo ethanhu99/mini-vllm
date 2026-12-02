@@ -112,9 +112,38 @@ HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_attention benchmarks/res
 HF_HUB_OFFLINE=1 .venv/bin/python -m benchmarks.capture_attention benchmarks/results/attention-dense.json --cache dense
 ```
 
-The before capture used the same script with the engine and cache modules from commit `b36fa6f` on `PYTHONPATH`. The JSON preserves the individual samples, peak allocator usage, profiler events, parity results, and cache source hashes.
+The before capture used the same script with the engine and cache modules from commit `b36fa6f` on `PYTHONPATH`. New captures require saved-token parity for both timed SDPA modes. Pass `--probe-eager` to include the historical FP16 eager failure as a diagnostic. The JSON preserves the individual samples, peak allocator usage, profiler events, parity results, and cache source hashes.
 
 The follow-up paged HTTP replay matched the previous paged capture's output token IDs for all 276 timed requests and recovered all 1,024 blocks after every round. Compared with that earlier capture, median throughput at eight concurrent 32-token prompts went from 162.5 to 176.5 output tokens/s and at 1,792 tokens from 98.3 to 102.4. At 12 offered requests/s, p95 engine time to first token went from 2.14 to 2.02 seconds. The 4 requests/s trial had similar throughput and p95 time to first token went from 97 to 110 ms. The sustained cases have one timed trial per rate.
+
+## Weight-only quantization
+
+The capture runs the paged worker directly on the RTX 4080 with the pinned Qwen2.5-1.5B-Instruct revision, PyTorch 2.15.0+cu132, Transformers 5.24.1, and optional TorchAO 0.18.0. It converts 196 Transformer linear layers after loading the original checkpoint. Embeddings and the output head retain the original precision. INT8 uses per-row weight scales. INT4 uses group size 128, HQQ, and the tiled CUDA packing format. Both quantized runs use BF16 activations and KV storage, so the unquantized BF16 run controls for that dtype. The KV pool is 448 MiB in every mode.
+
+The timed cases use one 32-token prompt, one 1,792-token prompt, and an eight-request burst containing two prompts at each of 32, 256, 1,024, and 1,792 tokens. Each case has two warmups and five timed rounds with greedy decoding and a 16-token cap. Throughput includes worker admission, prefill, sampling, and decode. Startup uses one load from the cached snapshot in a fresh process per mode, and peak CUDA memory refers to the PyTorch allocator. Quality checks use four saved token fixtures and ten fixed short-answer tasks with answers scored for content and requested format.
+
+| Weights / activations | Ready time | Conversion time | Startup peak | Mixed-eight peak | Short single tokens/s | Long single tokens/s | Mixed-eight tokens/s | Tasks passed | Exact saved sequences |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| FP16 / FP16 | 2.57 s | 0.00 s | 3.31 GiB | 3.48 GiB | 49.2 | 41.1 | 129.7 | 8/10 | 4/4 |
+| BF16 / BF16 | 2.12 s | 0.00 s | 3.31 GiB | 3.48 GiB | 48.4 | 37.0 | 139.4 | 8/10 | 4/4 |
+| INT8 / BF16 | 1.66 s | 0.20 s | 3.41 GiB | 2.26 GiB | 31.8 | 29.9 | 95.9 | 8/10 | 1/4 |
+| INT4 / BF16 | 6.91 s | 5.63 s | 3.74 GiB | 1.86 GiB | 38.5 | 17.7 | 57.2 | 6/10 | 0/4 |
+
+Versus the BF16 control, INT8 reduced mixed-burst peak allocation by 35% and throughput by 31%. INT4 reduced peak allocation by 47% and throughput by 59%. Both modes load the full checkpoint before conversion, so neither reduced startup peak memory. Startup times are individual observations. On the long single-request case, median time to first token was 101 ms in BF16, 111 ms in INT8, and 464 ms in INT4.
+
+The profiler recorded 196 packed INT4 matrix multiplications in one decode step, one for each converted linear. INT8 used floating-point matrix multiplication with casts and per-row scaling. With FP16 activations that INT8 path produced non-finite logits during prefill of the first saved fixture. INT4's tested packing format rejected FP16, and both variants passed finite-logit checks with BF16. INT8 matched the BF16 task score despite diverging on three saved sequences. INT4 additionally missed the extraction and translation tasks. The ten-task check gives a quality signal for these prompts.
+
+Run from the repository root with the pinned Qwen snapshot cached locally. The temporary install keeps TorchAO outside the serving environment. The `int8-fp16` mode reproduces the compatibility check and records invalid logits without reporting throughput.
+
+```bash
+quant_deps=$(mktemp -d)
+.venv/bin/python -m pip install --no-deps --target "$quant_deps" torchao==0.18.0
+for mode in fp16 bf16 int8 int4 int8-fp16; do
+  HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONPATH="$quant_deps" \
+    .venv/bin/python -m benchmarks.capture_quantization \
+    "benchmarks/results/quantization-$mode.json" --mode "$mode"
+done
+```
 
 ## Context scaling, sustained arrivals, and prefill
 

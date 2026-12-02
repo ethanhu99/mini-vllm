@@ -18,6 +18,8 @@ from engine.continuous_engine import (
     GenerationQueueFull,
     SlowStreamConsumer,
 )
+from engine.inference_engine import InferenceEngine
+from engine.model_runner import GenerationResult, GenerationUsage
 from engine.request import InferenceRequest, RequestStatus
 from engine.sampling import Sampler
 
@@ -537,6 +539,44 @@ def test_http_disconnect_releases_active_request(worker, monkeypatch, path):
         assert handles[0].request.decode_state is None
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("path", ["/generate", "/generate/stream"])
+def test_microbatch_disconnect_signals_generation(monkeypatch, path):
+    entered, stopped = Event(), Event()
+
+    class Runner:
+        def generate(self, prompt, *, cancellation_event, **kwargs):
+            entered.set()
+            assert cancellation_event.wait(5)
+            stopped.set()
+            return GenerationResult("", 0, 0, 0.0, "cancelled")
+
+        def stream(self, prompt, *, cancellation_event, **kwargs):
+            yield "partial "
+            self.generate(prompt, cancellation_event=cancellation_event)
+            return GenerationUsage(1, 1, "cancelled")
+
+    monkeypatch.setattr("engine.inference_engine.ModelRunner", lambda config: Runner())
+    engine = InferenceEngine(EngineConfig(device="cpu"))
+    monkeypatch.setattr(app, "state", State({"engine": engine}))
+
+    async def scenario():
+        post = AsgiPost(path, "A")
+        assert await asyncio.to_thread(entered.wait, 5)
+        post.incoming.put_nowait({"type": "http.disconnect"})
+        if path == "/generate":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(post.task, 5)
+        else:
+            await asyncio.wait_for(post.task, 5)
+        assert await asyncio.to_thread(stopped.wait, 1)
+        assert not post.body.endswith(b"data: [DONE]\n\n")
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        engine.close()
 
 
 def test_decode_failure_is_reported_after_sse_headers(worker, monkeypatch):

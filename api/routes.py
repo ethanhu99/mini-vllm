@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections.abc import AsyncGenerator, Awaitable
 from functools import partial
 from os import getenv
 from threading import Event, Lock
@@ -60,14 +61,13 @@ def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
         return app.state.engine
 
 
-def close_continuous_worker(app) -> None:
+def close_engine(app) -> None:
     # An in-flight lazy load can outlive the HTTP task that started it.
     with _engine_lock:
         engine = app.state.engine
-        if not isinstance(engine, ContinuousInferenceEngine):
-            return
         app.state.engine = None
-    engine.close()
+    if engine is not None:
+        engine.close()
 
 
 def _get_metrics(app) -> Metrics:
@@ -131,12 +131,14 @@ def _submit_continuous(
     return engine.submit(request, cancellation, stream=stream)
 
 
-async def _await_completion(handle: GenerationHandle, request: FastAPIRequest) -> GenerationResult:
+async def _await_completion(
+    generation: Awaitable[GenerationResult], request: FastAPIRequest
+) -> GenerationResult:
     async def wait_for_disconnect() -> None:
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    result = asyncio.wrap_future(handle.result)
+    result = asyncio.ensure_future(generation)
     disconnected = asyncio.create_task(wait_for_disconnect())
     try:
         done, _ = await asyncio.wait((result, disconnected), return_when=asyncio.FIRST_COMPLETED)
@@ -168,7 +170,8 @@ def metrics(request: FastAPIRequest) -> dict[str, int | float]:
         else:
             values["gpu_memory_allocated_mb"] = 0.0
             values["gpu_memory_peak_mb"] = 0.0
-    except Exception:
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("Unable to read CUDA allocator metrics: %s", exc)
         values["gpu_memory_allocated_mb"] = 0.0
         values["gpu_memory_peak_mb"] = 0.0
     return values
@@ -194,7 +197,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
     try:
         if isinstance(engine, ContinuousInferenceEngine):
             handle = _submit_continuous(engine, payload, request_id, cancellation_event)
-            generation = _await_completion(handle, request)
+            generation = asyncio.wrap_future(handle.result)
         else:
             # Baseline only: dispatch JSON through the blocking fixed-batch interface.
             generation = _run_in_thread(
@@ -204,10 +207,11 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
                 temperature=payload.temperature,
                 cancellation_event=cancellation_event,
             )
+        completion = _await_completion(generation, request)
         if payload.timeout_seconds is None:
-            result = await generation
+            result = await completion
         else:
-            result = await asyncio.wait_for(generation, timeout=payload.timeout_seconds)
+            result = await asyncio.wait_for(completion, timeout=payload.timeout_seconds)
     except asyncio.CancelledError:
         _record_failure(request.app, started)
         raise
@@ -295,17 +299,19 @@ async def generate_stream(
         deadline = (
             loop.time() + payload.timeout_seconds if payload.timeout_seconds is not None else None
         )
-        yield f"event: request\ndata: {json.dumps({'request_id': request_id})}\n\n"
+        pending: asyncio.Task[str | GenerationUsage] | None = None
         try:
+            yield f"event: request\ndata: {json.dumps({'request_id': request_id})}\n\n"
             while True:
-                next_call = _run_in_thread(next_fragment)
-                if deadline is None:
-                    fragment = await next_call
+                remaining = None if deadline is None else deadline - loop.time()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError
+                pending = asyncio.create_task(_run_in_thread(next_fragment))
+                if remaining is None:
+                    fragment = await asyncio.shield(pending)
                 else:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        raise TimeoutError
-                    fragment = await asyncio.wait_for(next_call, timeout=remaining)
+                    fragment = await asyncio.wait_for(asyncio.shield(pending), timeout=remaining)
+                pending = None
                 if isinstance(fragment, GenerationUsage):
                     usage = fragment
                     break
@@ -326,18 +332,26 @@ async def generate_stream(
             raise
         except Exception:
             _record_failure(request.app, started)
+            logger.exception("Microbatch stream failed for request %s", request_id)
             yield 'event: error\ndata: {"detail":"inference failed"}\n\n'
             return
+        finally:
+            cancellation_event.set()
+            # The executor can still be advancing the generator after the HTTP task is cancelled.
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            await _run_in_thread(iterator.close)
 
         yield _stream_usage(request.app, started, usage)
         yield "event: done\ndata: [DONE]\n\n"
 
-    return StreamingResponse(events(), media_type="text/event-stream")
+    return _GenerationStreamingResponse(events(), cancellation_event)
 
 
-class _ContinuousStreamingResponse(StreamingResponse):
-    def __init__(self, content, cancellation: Event) -> None:
+class _GenerationStreamingResponse(StreamingResponse):
+    def __init__(self, content: AsyncGenerator[str, None], cancellation: Event) -> None:
         super().__init__(content, media_type="text/event-stream")
+        self._events = content
         self.cancellation = cancellation
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
@@ -357,6 +371,7 @@ class _ContinuousStreamingResponse(StreamingResponse):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            await self._events.aclose()
 
 
 def _continuous_stream(
@@ -404,4 +419,4 @@ def _continuous_stream(
         finally:
             await fragments.aclose()
 
-    return _ContinuousStreamingResponse(events(), handle.cancellation)
+    return _GenerationStreamingResponse(events(), handle.cancellation)

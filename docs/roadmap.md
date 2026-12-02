@@ -139,6 +139,8 @@ Compared with the previous loopback capture, the optimized paged backend raised 
 
 Step 2 builds one right-aligned index tensor per paged decode batch and reuses it across all Qwen layers. On the RTX 4080, automatic SDPA used FlashAttention for equal-length batches and memory-efficient attention for mixed lengths. Both automatic and forced math SDPA preserved the 128 saved greedy tokens. The median for eight mixed-length requests fell from 38.86 to 27.80 ms per decode step, and the optimized trace attributed less than 1 ms per step to the gather on all three workloads. Direct block-table attention remains an extension. [Attention benchmark](../benchmarks/README.md#paged-decode-attention)
 
+Step 3 evaluated TorchAO INT8 and packed INT4 weight-only quantization on the paged worker with BF16 activations and KV storage. Against BF16, peak memory for an eight-request mixed burst fell from 3.48 GiB to 2.26 GiB in INT8 and 1.86 GiB in INT4. Throughput fell from 139.4 to 95.9 and 57.2 output tokens/s respectively. INT8 matched the BF16 score on ten short-answer tasks, and INT4 missed two additional tasks. FP16 remains the serving default. Milestone 7 will compare the modes on a shared serving workload. [Quantization benchmark](../benchmarks/README.md#weight-only-quantization)
+
 **Done when** at least one optimization has a controlled before-and-after result and the report explains which workload benefited and what changed in latency or memory.
 
 ## 7. Benchmark and monitor
