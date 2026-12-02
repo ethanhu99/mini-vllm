@@ -14,6 +14,7 @@ from benchmarks import benchmark as benchmark_cli
 from benchmarks.benchmark import load_workload
 from benchmarks.capture_continuous_baseline import stream
 from benchmarks.load_test import WorkloadRequest, replay_http
+from benchmarks.report import tables
 from benchmarks.results import (
     RequestResult,
     Trial,
@@ -267,3 +268,43 @@ def test_cli_replays_suite_with_saved_run_settings(monkeypatch, tmp_path):
         assert [item.offset_seconds for item in scenario.requests] == [
             index / scenario.offered_requests_per_second for index in range(48)
         ]
+
+
+def test_report_keeps_measured_errors_failed_warmups_and_unavailable_backends():
+    report = {
+        "run_config": {"http_protocol": "json"},
+        "workload": {
+            "scenarios": [
+                {
+                    "name": "concurrency-1",
+                    "client_concurrency": 1,
+                    "requests": [{"request_id": "one", "max_tokens": 8}],
+                }
+            ]
+        },
+        "serving": {
+            "continuous": {
+                "status": "failed",
+                "scenarios": {
+                    "concurrency-1": {
+                        "status": "failed",
+                        "summary": {"failures": 1},
+                        "trials": [{"requests": [{"request_id": "one", "error": "HTTP 429"}]}],
+                        "warmup_failures": [
+                            {"warmup": 1, "request_id": "one", "error": "HTTP 504"}
+                        ],
+                    }
+                },
+            },
+            "paged-int4": {"status": "skipped", "reason": "TorchAO unavailable"},
+        },
+    }
+    summary, requests = tables({"sweep": report})
+    assert [(row["status"], row["error"]) for row in summary] == [
+        ("failed", None),
+        ("skipped", "TorchAO unavailable"),
+    ]
+    assert [(row["phase"], row["error"], row["max_tokens"]) for row in requests] == [
+        ("measured", "HTTP 429", 8),
+        ("warmup", "HTTP 504", 8),
+    ]

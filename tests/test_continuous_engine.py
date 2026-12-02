@@ -127,6 +127,8 @@ def test_unset_backend_starts_paged_worker_on_first_seeded_request(path, monkeyp
     monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: runner)
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
+        idle = client.get("/metrics").json()
+        assert idle["model_loaded"] == idle["queue_depth"] == idle["active_requests"] == 0
         assert app.state.engine is None
         response = client.post(
             path, json={"prompt": "A", "max_tokens": 1, "temperature": 0.7, "seed": 0, "top_k": 1}
@@ -142,6 +144,11 @@ def test_unset_backend_starts_paged_worker_on_first_seeded_request(path, monkeyp
             assert response.json()["text"] == "a "
             assert response.json()["finish_reason"] == "length"
         assert pool.free_blocks == 1
+        metrics = client.get("/metrics").json()
+        assert metrics["requests"] == 1
+        assert metrics["failures"] == metrics["cancellations"] == 0
+        assert metrics["kv_cache_total_blocks"] == metrics["kv_cache_free_blocks"] == 1
+        assert metrics["kv_cache_reserved_blocks"] == metrics["kv_cache_live_tokens"] == 0
     assert app.state.engine is None
     assert not engine._worker.is_alive()
 
@@ -196,6 +203,8 @@ def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, mon
             c = AsgiPost("/generate/stream", "C", max_tokens=1, top_k=0, top_p=1.0, seed=0)
             calls.append(c)
             await asyncio.wait_for(submitted["C"].wait(), 5)
+            live = engine.metrics_snapshot()
+            assert (live["queue_depth"], live["active_requests"]) == (1, 2)
             release_joint.set()
 
             await asyncio.wait_for(c.token.wait(), 5)
@@ -241,6 +250,7 @@ def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, mon
             0,
         ]
         assert all(handle.request.decode_state is None for handle in handles.values())
+        assert engine.metrics_snapshot()["active_requests"] == 0
 
     asyncio.run(scenario())
 
@@ -537,6 +547,9 @@ def test_http_disconnect_releases_active_request(worker, monkeypatch, path):
         with pytest.raises(RuntimeError, match="cancelled"):
             await asyncio.wait_for(asyncio.wrap_future(handles[0].result), 5)
         assert handles[0].request.decode_state is None
+        metrics = app.state.metrics.snapshot()
+        assert metrics["requests"] == metrics["failures"] == metrics["cancellations"] == 1
+        assert engine.metrics_snapshot()["active_requests"] == 0
 
     asyncio.run(scenario())
 

@@ -62,6 +62,26 @@ First-text timing runs from the HTTP launch to the first nonempty SSE text event
 
 Each timed trial records peak allocated and reserved CUDA memory. Where available, the harness samples device-wide GPU activity with `nvidia-smi` every 200 ms and reports the sample count, mean, p95, and peak. Short trials can contain zero samples. Unavailable telemetry is recorded with a reason and null summary values. Paged modes also report peak committed tokens, peak reserved blocks, minimum free blocks, capacity stalls, and free blocks at trial end.
 
+## Benchmark report
+
+Replay the saved load suite with the four concurrency cases to produce one instrumented JSON capture for the charts. Set up the cached model and optional TorchAO as above. The saved report supplies the original modes, warmups, and trial count.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-concurrency-instrumented.json \
+  --workload benchmarks/results/qwen-load-suite.json \
+  --cases concurrency-1 concurrency-2 concurrency-4 concurrency-8
+```
+
+Use a Python environment with Matplotlib to render the report. Generate or reuse the SSE capture from [Queue, token timing, and GPU activity](#queue-token-timing-and-gpu-activity) for the timeline.
+
+```bash
+python3 -m benchmarks.report benchmarks/results/qwen-concurrency-instrumented.json \
+  benchmarks/results/qwen-report --timeline benchmarks/results/qwen-token-timing-sse.json
+```
+
+Open `report.md` in the output directory for the throughput, p95 engine TTFT, peak allocated and reserved CUDA memory charts, and a two-request timeline from a measured trial. `summary.csv` includes backend and case failures. `requests.csv` includes measured requests and failed warmups. `manifest.json` records both source checksums, run settings, and the request IDs used in the timeline.
+
 ## GPU memory measurements
 
 Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.

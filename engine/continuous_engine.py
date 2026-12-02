@@ -161,6 +161,17 @@ class ContinuousInferenceEngine:
             self._condition.notify_all()
         self._worker.join()
 
+    def metrics_snapshot(self) -> dict[str, int]:
+        with self._condition:
+            values = {
+                "queue_depth": len(self._pending),
+                "active_requests": len(self._active),
+                "kv_cache_capacity_stalls": self.cache_capacity_stalls,
+            }
+        if self.kv_cache is not None:
+            values.update(self.kv_cache.occupancy())
+        return values
+
     def _run(self) -> None:
         try:
             while True:
@@ -251,14 +262,15 @@ class ContinuousInferenceEngine:
                 except MemoryError:
                     # Keep the FIFO head waiting while admitted requests continue to decode.
                     if not handle.waited_for_cache:
-                        self.cache_capacity_stalls += 1
+                        with self._condition:
+                            self.cache_capacity_stalls += 1
                         handle.waited_for_cache = True
                     return
             with self._condition:
                 self._pending.popleft()
-            self.scheduler.add_request(request)
-            self.scheduler.schedule()
-            self._active[request.request_id] = handle
+                self.scheduler.add_request(request)
+                self.scheduler.schedule()
+                self._active[request.request_id] = handle
             handle.started_at = monotonic()
             cache_options = {"request_id": request.request_id} if pool is not None else {}
             logits, request.decode_state = self.model_runner.prefill(
@@ -342,7 +354,8 @@ class ContinuousInferenceEngine:
         self, handle: GenerationHandle, reason: str, outcome: GenerationResult | Exception
     ) -> None:
         request = handle.request
-        active = self._active.pop(request.request_id, None)
+        with self._condition:
+            active = self._active.pop(request.request_id, None)
         if self.kv_cache is not None:
             # GPU reads and writes run on the worker's one stream, including after reuse.
             self.kv_cache.release(request.request_id)

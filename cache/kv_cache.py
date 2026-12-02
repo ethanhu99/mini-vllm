@@ -94,6 +94,9 @@ class KVCache:
     def live_tokens(self) -> int:
         return self._blocks.live_tokens
 
+    def occupancy(self) -> dict[str, int]:
+        return self._blocks.occupancy()
+
     def validate_reservation(
         self, request_id: str, num_tokens: int, *, identity: object | None = None
     ) -> object:

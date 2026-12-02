@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from api.routes import close_engine, router
+from monitoring.metrics import Metrics
 
 
 @asynccontextmanager
@@ -21,6 +22,7 @@ async def lifespan(app: FastAPI):
 def create_app() -> FastAPI:
     app = FastAPI(title="MiniVLLM", version="0.1.0", lifespan=lifespan)
     app.state.engine = None
+    app.state.metrics = Metrics()
     app.include_router(router)
     return app
 

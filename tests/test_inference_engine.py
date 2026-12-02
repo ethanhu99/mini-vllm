@@ -293,6 +293,9 @@ def test_microbatch_sse_timeout_leaves_model_available(fake_backend, monkeypatch
         assert 'event: error\ndata: {"detail":"generation timed out"}' in response.text
         assert "event: usage" not in response.text
         assert client.post("/generate", json=payload).status_code == 200
+        metrics = client.get("/metrics").json()
+        assert (metrics["requests"], metrics["failures"], metrics["cancellations"]) == (2, 1, 0)
+        assert metrics["queue_depth"] == metrics["active_requests"] == 0
     assert app.state.engine is None
     assert not engine._batch_thread.is_alive()
 

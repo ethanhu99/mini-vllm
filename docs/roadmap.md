@@ -156,6 +156,8 @@ Step 2 adds mixed workloads at client concurrency 1, 2, 4, and 8 and at arrival 
 
 Step 3 records engine and client queue time, engine TTFT, inter-token latency, and paged KV occupancy in the shared harness. Continuous modes can replay the same workloads over SSE to measure client time to first visible text. The reports also include device-wide GPU utilization samples where available. [Queue, token timing, and GPU activity](../benchmarks/README.md#queue-token-timing-and-gpu-activity)
 
+Step 4 adds live queue, active request, cancellation, and paged KV metrics. The terminal dashboard can poll the endpoint. The report command exports CSV tables and generates the concurrency charts and a timeline from a measured overlapping request pair. [Live dashboard](../README.md#live-metrics) · [Benchmark report](../benchmarks/README.md#benchmark-report)
+
 **Done when** a documented command can reproduce the comparison, failures are visible alongside successes, and charts can be traced to the workload and configuration that generated them.
 
 ## 8. Package, verify, and publish

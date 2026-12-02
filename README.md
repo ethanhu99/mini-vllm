@@ -54,6 +54,18 @@ With either continuous backend, both generation routes accept optional `top_k`, 
 
 Successful generations report `input_tokens`, `output_tokens`, and `finish_reason`. Streaming sends these fields in an `event: usage` record immediately before `event: done` with `data: [DONE]`. A sampled EOS counts as one output token and is omitted from the text. EOS wins if it lands on the last allowed token. Other requests that exhaust their token budget report `length`. A stream that fails reports an error event.
 
+### Live metrics
+
+`GET /metrics` includes queue depth, active requests, failures, cancellations, and paged KV pool occupancy. Queue depth counts requests waiting inside the engine. Active requests are admitted requests using the model. For paged KV storage, reserved blocks include space held for future decoding, and live tokens count committed KV entries. The KV block fields are zero when an engine-managed pool is unavailable. Cancellations count disconnects before a terminal outcome and cancelled generation outcomes once per request. They are included in failures. Timeouts count as failures.
+
+Run the dashboard after starting the server.
+
+```bash
+.venv/bin/python -m monitoring.dashboard --watch --interval 1
+```
+
+Omit `--watch` for a single JSON snapshot. Use `--url` to point at a different `/metrics` endpoint.
+
 ## Next milestones
 
 1. Add a request/sequence representation and a simple FIFO scheduler.

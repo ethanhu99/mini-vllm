@@ -1,6 +1,7 @@
 """Allocates fixed-size cache blocks to requests."""
 
 from dataclasses import dataclass, field
+from threading import Lock
 
 from cache.block_table import BlockTable
 
@@ -24,6 +25,7 @@ class BlockManager:
         self.block_size = block_size
         self._free = list(range(num_blocks - 1, -1, -1))
         self._reservations: dict[str, Reservation] = {}
+        self._occupancy_lock = Lock()
         self.table = BlockTable()
 
     @property
@@ -38,6 +40,15 @@ class BlockManager:
     def live_tokens(self) -> int:
         return sum(reservation.num_tokens for reservation in self._reservations.values())
 
+    def occupancy(self) -> dict[str, int]:
+        with self._occupancy_lock:
+            return {
+                "kv_cache_total_blocks": self.num_blocks,
+                "kv_cache_free_blocks": self.free_blocks,
+                "kv_cache_reserved_blocks": self.reserved_blocks,
+                "kv_cache_live_tokens": self.live_tokens,
+            }
+
     def allocate(self, request_id: str, token_count: int) -> tuple[int, ...]:
         """Reserve the request's entire token budget, rounded up to whole blocks."""
         if token_count < 0:
@@ -49,9 +60,10 @@ class BlockManager:
             raise MemoryError("KV cache block capacity exceeded")
         blocks = tuple(reversed(self._free[-count:])) if count else ()
         self.table.set_blocks(request_id, blocks)
-        if count:
-            del self._free[-count:]
-        self._reservations[request_id] = Reservation(token_count)
+        with self._occupancy_lock:
+            if count:
+                del self._free[-count:]
+            self._reservations[request_id] = Reservation(token_count)
         return blocks
 
     def num_tokens(self, request_id: str) -> int:
@@ -79,10 +91,12 @@ class BlockManager:
     def append(self, request_id: str, token_count: int) -> None:
         """Commit written tokens within an existing reservation."""
         end = self.append_end(request_id, token_count)
-        self._reservations[request_id].num_tokens = end
+        with self._occupancy_lock:
+            self._reservations[request_id].num_tokens = end
 
     def release(self, request_id: str) -> tuple[int, ...]:
         blocks = self.table.remove(request_id)
-        self._reservations.pop(request_id, None)
-        self._free.extend(blocks)
+        with self._occupancy_lock:
+            self._reservations.pop(request_id, None)
+            self._free.extend(blocks)
         return blocks

@@ -28,10 +28,11 @@ from engine.continuous_engine import (
 from engine.inference_engine import InferenceEngine
 from engine.model_runner import GenerationResult, GenerationUsage
 from engine.request import InferenceRequest
-from monitoring.metrics import Metrics
+from monitoring.metrics import Metrics, RequestMetrics
 
 router = APIRouter()
 _engine_lock = Lock()
+_metrics_lock = Lock()
 logger = logging.getLogger(__name__)
 _DEFAULT_BACKEND = "continuous-paged"
 _BACKENDS = {
@@ -39,6 +40,18 @@ _BACKENDS = {
     "continuous": ContinuousInferenceEngine,
     "continuous-paged": ContinuousInferenceEngine,
 }
+_IDLE_ENGINE_METRICS = dict.fromkeys(
+    (
+        "queue_depth",
+        "active_requests",
+        "kv_cache_total_blocks",
+        "kv_cache_reserved_blocks",
+        "kv_cache_free_blocks",
+        "kv_cache_live_tokens",
+        "kv_cache_capacity_stalls",
+    ),
+    0,
+)
 
 
 async def _run_in_thread(func, *args, **kwargs):
@@ -72,17 +85,19 @@ def close_engine(app) -> None:
 
 def _get_metrics(app) -> Metrics:
     if not hasattr(app.state, "metrics"):
-        app.state.metrics = Metrics()
+        with _metrics_lock:
+            if not hasattr(app.state, "metrics"):
+                app.state.metrics = Metrics()
     return app.state.metrics
 
 
-def _record_failure(app, started: float) -> None:
-    _get_metrics(app).record(perf_counter() - started, failed=True)
+def _record_failure(app, started: float, *, cancelled=False) -> None:
+    _get_metrics(app).record(perf_counter() - started, failed=True, cancelled=cancelled)
 
 
-def _stream_usage(app, started: float, usage: GenerationUsage) -> str:
-    _get_metrics(app).record(
-        perf_counter() - started,
+def _stream_usage(outcome: RequestMetrics, usage: GenerationUsage) -> str:
+    outcome.record(
+        cancelled=usage.finish_reason == "cancelled",
         input_tokens=usage.prompt_tokens,
         output_tokens=usage.generated_tokens,
     )
@@ -160,7 +175,11 @@ def health() -> dict[str, str]:
 @router.get("/metrics")
 def metrics(request: FastAPIRequest) -> dict[str, int | float]:
     values = _get_metrics(request.app).snapshot()
-    values["model_loaded"] = int(request.app.state.engine is not None)
+    engine = request.app.state.engine
+    values["model_loaded"] = int(engine is not None)
+    values.update(_IDLE_ENGINE_METRICS)
+    if isinstance(engine, (InferenceEngine, ContinuousInferenceEngine)):
+        values.update(engine.metrics_snapshot())
     try:
         import torch
 
@@ -188,6 +207,9 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
+    except asyncio.CancelledError:
+        _record_failure(request.app, started, cancelled=True)
+        raise
     except Exception as exc:
         _record_failure(request.app, started)
         raise HTTPException(status_code=503, detail="model is unavailable") from exc
@@ -214,7 +236,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
         else:
             result = await asyncio.wait_for(completion, timeout=payload.timeout_seconds)
     except asyncio.CancelledError:
-        _record_failure(request.app, started)
+        _record_failure(request.app, started, cancelled=True)
         raise
     except TimeoutError as exc:
         _record_failure(request.app, started)
@@ -234,6 +256,7 @@ async def generate(payload: GenerateRequest, request: FastAPIRequest) -> Generat
     latency = perf_counter() - started
     _get_metrics(request.app).record(
         latency,
+        cancelled=result.finish_reason == "cancelled",
         input_tokens=result.prompt_tokens,
         output_tokens=result.generated_tokens,
     )
@@ -262,24 +285,28 @@ async def generate_stream(
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
+    except asyncio.CancelledError:
+        _record_failure(request.app, started, cancelled=True)
+        raise
     except Exception as exc:
         _record_failure(request.app, started)
         raise HTTPException(status_code=503, detail="model is unavailable") from exc
 
     request_id = str(uuid4())
     cancellation_event = Event()
+    outcome = RequestMetrics(_get_metrics(request.app), started)
     if isinstance(engine, ContinuousInferenceEngine):
         try:
             handle = _submit_continuous(
                 engine, payload, request_id, cancellation_event, stream=True
             )
         except GenerationQueueFull as exc:
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             raise HTTPException(status_code=429, detail=str(exc)) from exc
         except ValueError as exc:
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return _continuous_stream(engine, handle, request, started)
+        return _continuous_stream(engine, handle, outcome)
 
     # Baseline uses thread-pool iteration to adapt the Transformers streamer to SSE.
     iterator = engine.stream(
@@ -320,19 +347,15 @@ async def generate_stream(
                     yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
         except TimeoutError:
             cancellation_event.set()
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             yield 'event: error\ndata: {"detail":"generation timed out"}\n\n'
             return
         except ValueError as exc:
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
             return
-        except asyncio.CancelledError:
-            cancellation_event.set()
-            _record_failure(request.app, started)
-            raise
         except Exception:
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             logger.exception("Microbatch stream failed for request %s", request_id)
             yield 'event: error\ndata: {"detail":"inference failed"}\n\n'
             return
@@ -343,17 +366,20 @@ async def generate_stream(
                 await asyncio.gather(pending, return_exceptions=True)
             await _run_in_thread(iterator.close)
 
-        yield _stream_usage(request.app, started, usage)
+        yield _stream_usage(outcome, usage)
         yield "event: done\ndata: [DONE]\n\n"
 
-    return _GenerationStreamingResponse(events(), cancellation_event)
+    return _GenerationStreamingResponse(events(), cancellation_event, outcome)
 
 
 class _GenerationStreamingResponse(StreamingResponse):
-    def __init__(self, content: AsyncGenerator[str, None], cancellation: Event) -> None:
+    def __init__(
+        self, content: AsyncGenerator[str, None], cancellation: Event, outcome: RequestMetrics
+    ) -> None:
         super().__init__(content, media_type="text/event-stream")
         self._events = content
         self.cancellation = cancellation
+        self._outcome = outcome
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # Listen even when the ASGI server would only signal a disconnect on the next write.
@@ -368,6 +394,7 @@ class _GenerationStreamingResponse(StreamingResponse):
         except OSError:
             pass  # The socket can also close before the receive task reports the disconnect.
         finally:
+            self._outcome.record(cancelled=True)
             self.cancellation.set()
             for task in tasks:
                 task.cancel()
@@ -378,8 +405,7 @@ class _GenerationStreamingResponse(StreamingResponse):
 def _continuous_stream(
     engine: ContinuousInferenceEngine,
     handle: GenerationHandle,
-    request: FastAPIRequest,
-    started: float,
+    outcome: RequestMetrics,
 ) -> StreamingResponse:
     async def events():
         fragments = handle.text_fragments(engine.model_runner.tokenizer)
@@ -397,18 +423,14 @@ def _continuous_stream(
                 yield f"event: token\ndata: {json.dumps({'text': fragment})}\n\n"
             result = handle.result.result()
             yield _stream_usage(
-                request.app,
-                started,
+                outcome,
                 GenerationUsage(
                     result.prompt_tokens, result.generated_tokens, result.finish_reason
                 ),
             )
             yield "event: done\ndata: [DONE]\n\n"
-        except asyncio.CancelledError:
-            _record_failure(request.app, started)
-            raise
         except Exception as exc:
-            _record_failure(request.app, started)
+            outcome.record(failed=True)
             if isinstance(exc, (ValueError, SlowStreamConsumer)):
                 detail = str(exc)
             elif isinstance(exc, TimeoutError):
@@ -420,4 +442,4 @@ def _continuous_stream(
         finally:
             await fragments.aclose()
 
-    return _GenerationStreamingResponse(events(), handle.cancellation)
+    return _GenerationStreamingResponse(events(), handle.cancellation, outcome)
