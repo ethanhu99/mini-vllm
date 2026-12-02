@@ -123,7 +123,10 @@ def timed_requests(device, clients, request, plan, *, burst):
 
     with measure_gpu_memory(device) as memory:
         started, wall_seconds, samples = run_schedule(
-            clients, [(offset, (prompt, cap)) for offset, prompt, cap in plan], client, burst=burst
+            clients,
+            [(offset, (prompt, cap)) for offset, prompt, cap in plan],
+            client,
+            initial_clients=len(plan) if burst else 0,
         )
     for row, (offset, _, cap) in zip(samples, plan, strict=True):
         row["actual_arrival_ms"] = round((row.pop("started_at") - started) * 1_000, 3)

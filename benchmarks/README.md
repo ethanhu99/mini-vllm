@@ -25,6 +25,27 @@ All serving modes use the same loopback `POST /generate` route. The serialized r
 
 For a shorter run, pass `--rounds 1 --warmups 1`. Use `--modes` followed by one or more names from `--help` to select specific modes. The CLI writes the results and returns a nonzero exit status for a failed mode or an explicitly selected mode that was skipped.
 
+## Concurrency and sustained arrivals
+
+Run the Step 2 suite from the repository root with the same cached Qwen snapshot. With TorchAO available, the suite compares all seven HTTP serving modes. Each backend starts once, and the report stores startup separately. The defaults are one warmup and three measured trials per case and backend.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-load-suite.json --suite load
+```
+
+The concurrency sweep uses 1, 2, 4, and 8 client workers. Each case runs the same eight requests, crossing prompt lengths of 32, 256, 1,024, and 1,792 tokens with 12- and 32-token output caps. All requests are available at trial start, and each client takes the next request once its previous request finishes. The sustained cases replay the same mix on schedules of 4 and 12 requests per second, with 48 requests per trial. The client sends these requests at their scheduled offsets independently of prior completions, subject to the client worker limit.
+
+The report includes the configured arrival rate, achieved client launch rate, launch-delay percentiles, completed requests per second, and failures. Launch rate spans the first to last client launch. Completion and token rates use the full trial wall time, including the time it takes to finish queued work.
+
+Use a saved report as the `--workload` input to replay its scenarios and saved run settings. The report records protocol, modes, model revision, engine configuration, warmups, and trial count. Use `--cases`, `--modes`, `--warmups`, or `--rounds` to override the corresponding setting. The original Step 1 workload files and reports can still supply the request list.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-load-replay.json --workload benchmarks/results/qwen-load-suite.json \
+  --cases concurrency-8 arrivals-12 --modes continuous-paged
+```
+
 ## GPU memory measurements
 
 Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.

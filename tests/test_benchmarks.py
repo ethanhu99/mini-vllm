@@ -1,14 +1,25 @@
 import json
+import sys
 from dataclasses import asdict
 from io import BytesIO
+from threading import Barrier, Lock
+from time import monotonic
 from urllib.error import HTTPError
 
 import pytest
 
+from benchmarks import benchmark as benchmark_cli
 from benchmarks.benchmark import load_workload
 from benchmarks.capture_continuous_baseline import stream
 from benchmarks.load_test import WorkloadRequest, replay_http
-from benchmarks.results import summarize_latencies, summarize_trials, write_report
+from benchmarks.results import (
+    RequestResult,
+    Trial,
+    summarize_arrivals,
+    summarize_latencies,
+    summarize_trials,
+    write_report,
+)
 
 
 @pytest.mark.parametrize("text", ["", "visible"])
@@ -107,3 +118,89 @@ def test_workload_rejects_ambiguous_replays(tmp_path, ids, offsets, message):
     path.write_text(json.dumps({"requests": requests}))
     with pytest.raises(ValueError, match=message):
         load_workload(path, {})
+
+
+def test_fixed_concurrency_reuses_clients_for_the_rest_of_the_workload(monkeypatch):
+    first_wave = Barrier(2, timeout=5)
+    lock = Lock()
+    active = peak = 0
+
+    def generate(url, item, origin):
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        if item.request_id in ("0", "1"):
+            first_wave.wait()
+        with lock:
+            active -= 1
+        return RequestResult(item.request_id, 0, monotonic() - origin, 0)
+
+    monkeypatch.setattr("benchmarks.load_test._generate", generate)
+    workload = [WorkloadRequest(str(index), "prompt", 0, 1) for index in range(5)]
+    trial = replay_http("unused", workload, client_concurrency=2)
+    assert peak == 2
+    assert [row.request_id for row in trial.requests] == [item.request_id for item in workload]
+
+
+def test_arrival_summary_uses_launches_even_when_requests_fail():
+    trial = Trial(
+        wall_seconds=4,
+        requests=[
+            RequestResult("a", 0, 0.1, 1),
+            RequestResult("b", 0.25, 0.35, 1, error="HTTP 429"),
+            RequestResult("c", 0.5, 0.6, 1),
+        ],
+    )
+    summary = summarize_arrivals([trial])
+    assert summary["median_client_launch_rate_requests_per_second"] == pytest.approx(4)
+    assert summary["p95_client_launch_delay_seconds"] == pytest.approx(0.1)
+
+
+def test_cli_replays_suite_with_saved_run_settings(monkeypatch, tmp_path):
+    path = tmp_path / "load.json"
+    replay = tmp_path / "replay.json"
+    captured = []
+    monkeypatch.setattr(benchmark_cli, "snapshot_download", lambda *args, **kwargs: "/model")
+
+    def run_mode(mode, snapshot, scenarios, args, reference):
+        captured.append(
+            (mode, scenarios, args.device, args.rounds, args.warmups, args.engine_configs)
+        )
+        return {"status": "complete", "engine_config": {"max_num_seqs": 5}}
+
+    monkeypatch.setattr(benchmark_cli, "run_mode", run_mode)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark",
+            str(path),
+            "--suite",
+            "load",
+            "--device",
+            "cpu",
+            "--modes",
+            "continuous",
+            "--rounds",
+            "2",
+            "--warmups",
+            "0",
+        ],
+    )
+    assert benchmark_cli.main() == 0
+
+    monkeypatch.setattr(sys, "argv", ["benchmark", str(replay), "--workload", str(path)])
+    assert benchmark_cli.main() == 0
+    first, second = captured
+    assert first[:5] == second[:5]
+    assert second[5] == {"continuous": {"max_num_seqs": 5}}
+    scenarios = second[1]
+    assert [scenario.client_concurrency for scenario in scenarios[:4]] == [1, 2, 4, 8]
+    assert all(scenario.requests == scenarios[0].requests for scenario in scenarios[:4])
+    assert [scenario.offered_requests_per_second for scenario in scenarios[4:]] == [4, 12]
+    for scenario in scenarios[4:]:
+        assert len(scenario.requests) == 48
+        assert [item.offset_seconds for item in scenario.requests] == [
+            index / scenario.offered_requests_per_second for index in range(48)
+        ]

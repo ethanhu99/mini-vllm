@@ -9,9 +9,9 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import UTC, datetime
+from functools import partial
 from importlib.metadata import version
 from importlib.util import find_spec
-from itertools import pairwise
 from pathlib import Path
 from time import monotonic, perf_counter
 from unittest.mock import patch
@@ -27,7 +27,20 @@ from benchmarks.capture_quantization import load_runner
 from benchmarks.capture_transformers_baseline import REFERENCE, generate_greedy
 from benchmarks.gpu_memory import measure_gpu_memory
 from benchmarks.load_test import MAX_REPLAY_CLIENTS, WorkloadRequest, replay_http
-from benchmarks.results import RequestResult, Trial, summarize_trials, write_report
+from benchmarks.results import (
+    RequestResult,
+    Trial,
+    summarize_arrivals,
+    summarize_trials,
+    write_report,
+)
+from benchmarks.workloads import (
+    Scenario,
+    load_suite,
+    parse_requests,
+    parse_scenarios,
+    read_manifest,
+)
 from engine.config import EngineConfig
 from engine.continuous_engine import ContinuousInferenceEngine
 from engine.inference_engine import InferenceEngine
@@ -64,19 +77,8 @@ def load_workload(path: Path | None, reference: dict) -> list[WorkloadRequest]:
             WorkloadRequest(name, fixture["prompt"], 0, reference["metadata"]["max_new_tokens"])
             for name, fixture in reference["fixtures"].items()
         ]
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(document, dict) and "workload" in document:
-        document = document["workload"]
-    if not isinstance(document, dict) or not isinstance(document.get("requests"), list):
-        raise TypeError("expected a workload object with a requests array")
-    workload = [WorkloadRequest(**row) for row in document["requests"]]
-    if not workload:
-        raise ValueError("the workload must contain at least one request")
-    if len({row.request_id for row in workload}) != len(workload):
-        raise ValueError("workload request IDs must be unique")
-    if any(left.offset_seconds > right.offset_seconds for left, right in pairwise(workload)):
-        raise ValueError("workload requests must be ordered by offset_seconds")
-    return workload
+    workload, _ = read_manifest(path)
+    return parse_requests(workload.get("requests"))
 
 
 def replay_direct(runner: ModelRunner, workload: list[WorkloadRequest]) -> Trial:
@@ -153,7 +155,40 @@ def check_fixtures(mode, reference, workload, trials):
     return {"checked_requests": checked, "mismatches": mismatches}
 
 
-def run_serving(mode, config, workload, warmups, rounds, startup):
+def measure_scenarios(mode, run, device, scenarios, args, reference, *, check_parity):
+    results = {}
+    for scenario in scenarios:
+        trials, warmup_failures = measure_trials(
+            partial(run, scenario), device, args.warmups, args.rounds
+        )
+        summary = summarize_trials(trials)
+        failed = bool(warmup_failures or summary["failures"])
+        if mode != "direct" and scenario.offered_requests_per_second is not None:
+            summary.update(summarize_arrivals(trials))
+        result = {"trials": trials, "summary": summary, "warmup_failures": warmup_failures}
+        if check_parity:
+            fixture_check = check_fixtures(mode, reference, scenario.requests, trials)
+            result["fixture_check"] = fixture_check
+            failed |= bool(fixture_check["mismatches"])
+        if mode == "serialized" and any(trial.fixed_batch_sizes for trial in trials):
+            result["error"] = "serialized serving formed a fixed batch"
+            failed = True
+        if (
+            mode == "microbatch"
+            and args.reference_burst
+            and not failed
+            and not any(size > 1 for trial in trials for size in trial.fixed_batch_sizes or ())
+        ):
+            result["error"] = "the reference burst did not form a fixed batch"
+            failed = True
+        result["status"] = "failed" if failed else "complete"
+        results[scenario.name] = result
+        if args.multi_case:
+            print(f"{mode}/{scenario.name}: {result['status']}", flush=True)
+    return results
+
+
+def run_serving(mode, config, scenarios, args, reference, startup, *, check_parity):
     origin = monotonic()
     application = create_app()
     if mode in FIXED:
@@ -178,9 +213,13 @@ def run_serving(mode, config, workload, warmups, rounds, startup):
             batch_sizes.append(len(prompts))
             return generate_batch(prompts, **options)
 
-        def run():
+        def run(scenario):
             batch_sizes.clear()
-            trial = replay_http(url, workload)
+            trial = replay_http(
+                url,
+                scenario.requests,
+                client_concurrency=scenario.client_concurrency or MAX_REPLAY_CLIENTS,
+            )
             if mode in FIXED:
                 trial.fixed_batch_sizes = batch_sizes.copy()
             return trial
@@ -192,12 +231,20 @@ def run_serving(mode, config, workload, warmups, rounds, startup):
         )
         with serve_api(application) as url, observe:
             startup["wall_seconds"] = monotonic() - origin
-            return measure_trials(run, runner.device, warmups, rounds)
+            return measure_scenarios(
+                mode,
+                run,
+                runner.device,
+                scenarios,
+                args,
+                reference,
+                check_parity=check_parity,
+            )
     finally:
         close_engine(application)
 
 
-def run_mode(mode, snapshot, workload, args, reference):
+def run_mode(mode, snapshot, scenarios, args, reference):
     if mode in QUANTIZED:
         if args.device != "cuda":
             return {"status": "skipped", "reason": "TorchAO benchmark modes require CUDA"}
@@ -219,13 +266,24 @@ def run_mode(mode, snapshot, workload, args, reference):
     result = {
         "status": "failed",
         "transport": "in-process" if mode == "direct" else "loopback HTTP POST /generate",
-        "engine_config": {
-            **asdict(config),
-            "model_name": reference["metadata"]["engine"]["model_name"],
-        },
         "startup": startup,
     }
     try:
+        saved = args.engine_configs.get(mode, {})
+        if saved:
+            config = EngineConfig(
+                **{
+                    **saved,
+                    "model_name": snapshot,
+                    "device": args.device,
+                    "dtype": saved["dtype"] if saved["device"] == args.device else dtype,
+                }
+            )
+        result["engine_config"] = {**asdict(config), "model_name": args.model_id}
+        check_parity = (
+            config.dtype == "float16"
+            and args.revision == reference["metadata"]["model_and_tokenizer_revision"]
+        )
         if mode == "direct":
             runner = ModelRunner(config)
             startup.update(
@@ -233,69 +291,121 @@ def run_mode(mode, snapshot, workload, args, reference):
                 model_load_seconds=runner.model_load_time_seconds,
                 attention_backend=runner.model.config._attn_implementation,
             )
-            trials, warmup_failures = measure_trials(
-                lambda: replay_direct(runner, workload), runner.device, args.warmups, args.rounds
+            scenario_results = measure_scenarios(
+                mode,
+                lambda scenario: replay_direct(runner, scenario.requests),
+                runner.device,
+                scenarios,
+                args,
+                reference,
+                check_parity=check_parity,
             )
         else:
-            trials, warmup_failures = run_serving(
-                mode, config, workload, args.warmups, args.rounds, startup
+            scenario_results = run_serving(
+                mode,
+                config,
+                scenarios,
+                args,
+                reference,
+                startup,
+                check_parity=check_parity,
             )
     except Exception as exc:  # noqa: BLE001 - preserve other modes when a backend fails
         result["error"] = f"{type(exc).__name__}: {exc}"
         return result
 
-    summary = summarize_trials(trials)
-    failed = bool(warmup_failures or summary["failures"])
-    if dtype == "float16":
-        fixture_check = check_fixtures(mode, reference, workload, trials)
-        result["fixture_check"] = fixture_check
-        failed |= bool(fixture_check["mismatches"])
-    if mode == "serialized" and any(trial.fixed_batch_sizes for trial in trials):
-        result["error"] = "serialized serving formed a fixed batch"
-        failed = True
-    if (
-        mode == "microbatch"
-        and args.workload is None
-        and not failed
-        and not any(size > 1 for trial in trials for size in trial.fixed_batch_sizes or ())
-    ):
-        result["error"] = "the reference burst did not form a fixed batch"
-        failed = True
-    result.update(
-        status="failed" if failed else "complete",
-        trials=trials,
-        summary=summary,
-        warmup_failures=warmup_failures,
-    )
+    if args.multi_case:
+        result["scenarios"] = scenario_results
+        complete = all(case["status"] == "complete" for case in scenario_results.values())
+        result["status"] = "complete" if complete else "failed"
+    else:
+        result.update(scenario_results[scenarios[0].name])
     return result
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="JSON report path")
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--suite", choices=("load",), help="run the concurrency and arrival sweep")
+    source.add_argument(
         "--workload", type=Path, help="workload JSON or a previous report to replay"
     )
-    parser.add_argument("--modes", nargs="+", choices=MODES, help="default: try every mode")
-    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
-    parser.add_argument("--warmups", type=int, default=2, help="warmup trials per mode")
-    parser.add_argument("--rounds", type=int, default=3, help="measured trials per mode")
+    parser.add_argument("--cases", nargs="+", help="select named cases from a load suite")
+    parser.add_argument("--modes", nargs="+", choices=MODES, help="select benchmark modes")
+    parser.add_argument("--device", choices=("cuda", "cpu"))
+    parser.add_argument("--warmups", type=int, help="warmup trials per case and mode")
+    parser.add_argument("--rounds", type=int, help="measured trials per case and mode")
     args = parser.parse_args()
-    if args.warmups < 0 or args.rounds < 1:
-        parser.error("--warmups must be nonnegative and --rounds must be positive")
-    if args.device == "cuda" and not torch.cuda.is_available():
-        parser.error("CUDA is unavailable. Use --device cpu for a functional smoke run.")
     reference = json.loads(REFERENCE.read_text(encoding="utf-8"))
+    args.reference_burst = args.workload is None and args.suite is None
+    settings = {}
     try:
-        workload = load_workload(args.workload, reference)
+        if args.reference_burst:
+            scenarios = [Scenario("burst", load_workload(None, reference))]
+            args.multi_case = False
+        elif args.suite:
+            scenarios = load_suite()
+            args.multi_case = True
+        else:
+            workload, settings = read_manifest(args.workload)
+            args.multi_case = "scenarios" in workload
+            scenarios = (
+                parse_scenarios(workload)
+                if args.multi_case
+                else [Scenario("workload", parse_requests(workload.get("requests")))]
+            )
     except (OSError, ValueError, TypeError) as exc:
         parser.error(f"invalid workload: {exc}")
-    model_id = reference["metadata"]["engine"]["model_name"]
-    revision = reference["metadata"]["model_and_tokenizer_revision"]
+    if args.cases:
+        unknown_cases = set(args.cases) - {scenario.name for scenario in scenarios}
+        if unknown_cases or not args.multi_case:
+            parser.error(
+                f"--cases must select available suite cases: {', '.join(s.name for s in scenarios)}"
+            )
+        scenarios = [scenario for scenario in scenarios if scenario.name in args.cases]
+
+    args.device = args.device or settings.get("device", "cuda")
+    if args.device not in ("cuda", "cpu"):
+        parser.error("device must be cuda or cpu")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA is unavailable. Use --device cpu for a functional smoke run.")
+    if settings.get("http_protocol", "json") != "json":
+        parser.error("the shared harness currently supports the JSON HTTP protocol")
+    if args.warmups is None:
+        args.warmups = settings.get("warmups", 1 if args.multi_case else 2)
+    if args.rounds is None:
+        args.rounds = settings.get("rounds", 3)
+    if (
+        type(args.warmups) is not int
+        or type(args.rounds) is not int
+        or args.warmups < 0
+        or args.rounds < 1
+    ):
+        parser.error("warmups must be a nonnegative integer and rounds must be positive")
+    strict_modes = args.modes is not None or settings.get("require_modes", False)
+    defaults = MODES[1:] if args.multi_case else MODES
+    modes = args.modes or settings.get("modes", defaults)
+    if (
+        not isinstance(modes, (tuple, list))
+        or not modes
+        or any(mode not in MODES for mode in modes)
+    ):
+        parser.error("expected a nonempty list of supported modes")
+    modes = list(dict.fromkeys(modes))
+    args.engine_configs = settings.get("engine_configs", {})
+    if not isinstance(args.engine_configs, dict):
+        parser.error("engine_configs must be an object keyed by mode")
+    args.model_id = settings.get("model", reference["metadata"]["engine"]["model_name"])
+    args.revision = settings.get(
+        "model_revision", reference["metadata"]["model_and_tokenizer_revision"]
+    )
     try:
-        snapshot = snapshot_download(model_id, revision=revision, local_files_only=True)
+        snapshot = snapshot_download(args.model_id, revision=args.revision, local_files_only=True)
     except LocalEntryNotFoundError:
-        parser.error(f"cache {model_id} at revision {revision} before running this benchmark")
+        parser.error(
+            f"cache {args.model_id} at revision {args.revision} before running this benchmark"
+        )
 
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -312,13 +422,13 @@ def main() -> int:
         check=False,
     )
     report = {
-        "format_version": 1,
+        "format_version": 2,
         "metadata": {
             "captured_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
             "commit": commit or None,
             "worktree_dirty": bool(worktree.stdout) if worktree.returncode == 0 else None,
-            "model": model_id,
-            "model_and_tokenizer_revision": revision,
+            "model": args.model_id,
+            "model_and_tokenizer_revision": args.revision,
             "device": args.device,
             "hardware": torch.cuda.get_device_name()
             if args.device == "cuda"
@@ -335,23 +445,38 @@ def main() -> int:
             "trials_per_mode": args.rounds,
             "max_http_clients": MAX_REPLAY_CLIENTS,
         },
-        "workload": {"requests": [asdict(item) for item in workload]},
+        "run_config": {
+            "http_protocol": "json",
+            "device": args.device,
+            "modes": modes,
+            "require_modes": strict_modes,
+            "model": args.model_id,
+            "model_revision": args.revision,
+            "warmups": args.warmups,
+            "rounds": args.rounds,
+            "engine_configs": {},
+        },
+        "workload": (
+            {"scenarios": [asdict(scenario) for scenario in scenarios]}
+            if args.multi_case
+            else {"requests": [asdict(item) for item in scenarios[0].requests]}
+        ),
         "serving": {},
     }
     failed = False
-    for mode in dict.fromkeys(args.modes or MODES):
+    for mode in modes:
         gc.collect()
         if args.device == "cuda":
             torch.cuda.empty_cache()
-        result = run_mode(mode, snapshot, workload, args, reference)
+        result = run_mode(mode, snapshot, scenarios, args, reference)
+        if "engine_config" in result:
+            report["run_config"]["engine_configs"][mode] = result["engine_config"]
         if mode == "direct":
             report["direct_transformers"] = result
         else:
             report["serving"][mode] = result
         print(f"{mode}: {result['status']}", flush=True)
-        failed |= result["status"] == "failed" or (
-            result["status"] == "skipped" and args.modes is not None
-        )
+        failed |= result["status"] == "failed" or (result["status"] == "skipped" and strict_modes)
     write_report(args.output, report)
     print(f"Wrote {args.output}")
     return int(failed)

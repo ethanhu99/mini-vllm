@@ -49,21 +49,21 @@ def post_json(url, payload, *, timeout=60):
     return urlopen(request, timeout=timeout)
 
 
-def run_schedule(clients, jobs, request, *, burst):
+def run_schedule(clients, jobs, request, *, initial_clients: int = 0):
     """Run offset/item pairs and return trial timing and rows in workload order."""
-    barrier = Barrier(len(jobs) + 1, timeout=10) if burst else None
+    barrier = Barrier(initial_clients + 1, timeout=10) if initial_clients else None
 
-    def invoke(item):
-        if barrier is not None:
+    def invoke(index, item):
+        if barrier is not None and index < initial_clients:
             barrier.wait()
         return request(item, started)
 
     started = monotonic()
     futures = []
-    for offset, item in jobs:
+    for index, (offset, item) in enumerate(jobs):
         if barrier is None:
             sleep(max(0.0, started + offset - monotonic()))
-        futures.append(clients.submit(invoke, item))
+        futures.append(clients.submit(invoke, index, item))
     if barrier is not None:
         barrier.wait()
     samples = [future.result() for future in futures]
@@ -111,17 +111,21 @@ def _generate(url: str, item: WorkloadRequest, origin: float) -> RequestResult:
     return row
 
 
-def replay_http(url: str, workload: list[WorkloadRequest]) -> Trial:
+def replay_http(
+    url: str, workload: list[WorkloadRequest], *, client_concurrency: int = MAX_REPLAY_CLIENTS
+) -> Trial:
     if not workload:
         raise ValueError("the workload must contain at least one request")
-    workers = min(len(workload), MAX_REPLAY_CLIENTS)
-    burst = len(workload) <= workers and all(item.offset_seconds == 0 for item in workload)
+    if client_concurrency < 1:
+        raise ValueError("client concurrency must be positive")
+    workers = min(len(workload), client_concurrency)
+    initial_clients = workers if all(item.offset_seconds == 0 for item in workload) else 0
     with ThreadPoolExecutor(max_workers=workers) as clients:
         _, elapsed, rows = run_schedule(
             clients,
             [(item.offset_seconds, item) for item in workload],
             lambda item, started: _generate(url, item, started),
-            burst=burst,
+            initial_clients=initial_clients,
         )
     return Trial(elapsed, rows)
 

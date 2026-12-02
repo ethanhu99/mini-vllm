@@ -76,6 +76,26 @@ def summarize_trials(trials: list[Trial]) -> dict:
     }
 
 
+def summarize_arrivals(trials: list[Trial]) -> dict:
+    launch_rates = []
+    delays = []
+    for trial in trials:
+        scheduled = [row for row in trial.requests if row.scheduled_offset_seconds is not None]
+        starts = [row.started_offset_seconds for row in scheduled]
+        if len(starts) > 1 and max(starts) > min(starts):
+            launch_rates.append((len(starts) - 1) / (max(starts) - min(starts)))
+        delays.extend(
+            row.started_offset_seconds - row.scheduled_offset_seconds for row in scheduled
+        )
+    return {
+        "median_client_launch_rate_requests_per_second": median(launch_rates)
+        if launch_rates
+        else None,
+        "p95_client_launch_delay_seconds": p95(delays) if delays else None,
+        "max_client_launch_delay_seconds": max(delays) if delays else None,
+    }
+
+
 def write_report(path: Path, report: dict) -> None:
     def encode_trial(trial):
         return {**asdict(trial), **trial.rates()}
