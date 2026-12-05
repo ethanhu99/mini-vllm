@@ -221,6 +221,14 @@ def test_arrival_summary_uses_launches_even_when_requests_fail():
     assert summary["p95_client_launch_delay_seconds"] == pytest.approx(0.1)
 
 
+def test_git_metadata_is_optional(monkeypatch, tmp_path):
+    def missing_git(*args, **kwargs):
+        raise FileNotFoundError("git")
+
+    monkeypatch.setattr(benchmark_cli.subprocess, "run", missing_git)
+    assert benchmark_cli.git_metadata(tmp_path) == {"commit": None, "worktree_dirty": None}
+
+
 def test_cli_replays_suite_with_saved_run_settings(monkeypatch, tmp_path):
     path = tmp_path / "load.json"
     replay = tmp_path / "replay.json"

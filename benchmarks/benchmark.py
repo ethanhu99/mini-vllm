@@ -344,6 +344,26 @@ def run_mode(mode, snapshot, scenarios, args, reference):
     return result
 
 
+def git_metadata(path: Path) -> dict[str, str | bool | None]:
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=path, capture_output=True, text=True, check=False
+        )
+        worktree = subprocess.run(
+            ["git", "--no-optional-locks", "status", "--porcelain"],
+            cwd=path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {"commit": None, "worktree_dirty": None}
+    return {
+        "commit": commit.stdout.strip() or None,
+        "worktree_dirty": bool(worktree.stdout) if worktree.returncode == 0 else None,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="JSON report path")
@@ -435,26 +455,11 @@ def main() -> int:
             f"cache {args.model_id} at revision {args.revision} before running this benchmark"
         )
 
-    commit = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=REFERENCE.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-    ).stdout.strip()
-    worktree = subprocess.run(
-        ["git", "--no-optional-locks", "status", "--porcelain"],
-        cwd=REFERENCE.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
     report = {
         "format_version": 3,
         "metadata": {
             "captured_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-            "commit": commit or None,
-            "worktree_dirty": bool(worktree.stdout) if worktree.returncode == 0 else None,
+            **git_metadata(REFERENCE.parent),
             "model": args.model_id,
             "model_and_tokenizer_revision": args.revision,
             "device": args.device,
@@ -464,8 +469,17 @@ def main() -> int:
             "platform": platform.platform(),
             "python": platform.python_version(),
             "packages": {
-                name: version(name)
-                for name in ("torch", "transformers", "tokenizers", "uvicorn", "fastapi")
+                "torch": torch.__version__,
+                **{
+                    name: version(name)
+                    for name in (
+                        "transformers",
+                        "tokenizers",
+                        "huggingface-hub",
+                        "uvicorn",
+                        "fastapi",
+                    )
+                },
             },
             "torch_cuda": torch.version.cuda,
             "torchao": version("torchao") if find_spec("torchao") is not None else None,

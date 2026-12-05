@@ -82,6 +82,66 @@ python3 -m benchmarks.report benchmarks/results/qwen-concurrency-instrumented.js
 
 Open `report.md` in the output directory for the throughput, p95 engine TTFT, peak allocated and reserved CUDA memory charts, and a two-request timeline from a measured trial. `summary.csv` includes backend and case failures. `requests.csv` includes measured requests and failed warmups. `manifest.json` records both source checksums, run settings, and the request IDs used in the timeline.
 
+## Native WSL and Docker
+
+Build `mini-vllm:local` using the [GPU Docker instructions](../README.md#gpu-docker-image) and cache the pinned Qwen snapshot before switching to offline mode. The comparison uses `continuous-paged` in FP16 on one GPU. Stop any running MiniVLLM server and run the commands in order from the repository root.
+
+The benchmark harness starts its own instrumented loopback HTTP server in each environment. Docker uses the installed serving package and mounts the benchmark sources, offline Hub cache, and output directory. To try the packaged API, start the normal server and run the [HTTP demo](../examples/client.py) with `python examples/client.py`. [Request lifecycle](../docs/architecture.md#default-request-lifecycle)
+
+```bash
+mkdir -p "$PWD/benchmarks/results"
+reports=$(mktemp -d "$PWD/benchmarks/results/m8-deployment.XXXXXX")
+hf_hub_cache="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+
+run_native() {
+  local output=$1
+  shift
+  .venv/bin/python -m benchmarks.benchmark "$reports/$output" "$@"
+}
+
+run_docker() {
+  local output=$1
+  shift
+  docker run --rm --gpus all --network none \
+    --mount "type=bind,src=${hf_hub_cache},dst=/hf-hub,readonly" \
+    --mount "type=bind,src=$PWD/benchmarks,dst=/benchmark-src/benchmarks,readonly" \
+    --mount "type=bind,src=${reports},dst=/reports" \
+    -e HF_HUB_CACHE=/hf-hub -e HF_HUB_OFFLINE -e OMP_NUM_THREADS -e MKL_NUM_THREADS \
+    -w /benchmark-src mini-vllm:local \
+    python -m benchmarks.benchmark "/reports/$output" "$@"
+}
+
+run_native native-burst.json --modes continuous-paged --protocol json --warmups 2 --rounds 7
+run_docker docker-burst.json --modes continuous-paged --protocol json --warmups 2 --rounds 7
+run_native native-load.json --suite load --modes continuous-paged --protocol json --warmups 1 --rounds 3
+run_docker docker-load.json --workload /reports/native-load.json
+run_docker docker-sse.json --workload /reports/native-load.json --protocol sse \
+  --cases concurrency-8 arrivals-4 arrivals-12
+run_native native-sse.json --workload "$reports/docker-sse.json"
+```
+
+The RTX 4080 comparison used driver `621.40`, Python `3.11.18`, PyTorch `2.15.0+cu132`, and Transformers `5.24.1` in both environments. The JSON burst used two warmups and seven measured trials. Each mixed-workload case used one warmup and three measured trials. The JSON runs started on WSL and the SSE runs started in Docker. Each pair matched the model revision, request schedule, engine settings, and attention backend (`sdpa`). Some indirect packages differed, including `huggingface-hub` and `nvidia-nvjitlink`, so these measurements compare the tested deployments.
+
+The values in each cell are **native WSL / Docker**. Throughput is the median across trials. Both p95 columns summarize the completed requests across measured trials.
+
+| Workload | Output tokens/s | p95 engine TTFT (ms) | p95 first visible text (ms) |
+| --- | ---: | ---: | ---: |
+| JSON, four-request burst | 164.3 / 176.8 | 104 / 98 | — |
+| JSON, concurrency 1 | 61.7 / 59.1 | 75 / 77 | — |
+| JSON, concurrency 2 | 88.5 / 89.3 | 92 / 91 | — |
+| JSON, concurrency 4 | 143.5 / 140.4 | 182 / 185 | — |
+| JSON, concurrency 8 | 163.7 / 164.8 | 416 / 415 | — |
+| JSON, 4 requests/s | 85.0 / 85.0 | 87 / 90 | — |
+| JSON, 12 requests/s | 191.6 / 195.2 | 838 / 800 | — |
+| SSE, concurrency 8 | 148.0 / 154.0 | 435 / 413 | 442 / 420 |
+| SSE, 4 requests/s | 84.8 / 85.0 | 87 / 92 | 88 / 93 |
+| SSE, 12 requests/s | 186.0 / 183.0 | 1,014 / 1,089 | 1,016 / 1,091 |
+
+Mixed-workload throughput medians were within 5% in every case. Both deployments reached 3.42 GiB peak allocated GPU memory and 3.68 GiB peak reserved. The harness reached both scheduled arrival rates and recorded zero failures across 724 measured requests per environment and their warmups. All 1,024 KV blocks were free at the end of every timed trial, with zero cache capacity stalls.
+
+All 28 timed burst responses per environment matched the saved fixtures. In the mixed load, one native JSON response at 4 requests/s used different wording for a 1,792-token prompt. It had the same token counts and finish reason as its Docker counterpart. The other 17 native repetitions of that prompt and output cap in that case matched Docker.
+
 ## GPU memory measurements
 
 Each capture script now records starting and peak **allocated** memory (live PyTorch CUDA allocations) and **reserved** memory (GPU memory held by PyTorch's caching allocator) in bytes for every timed round. The summary reports the maximum peak across the timed rounds and the largest increase in allocated memory above that round's start. The scripts synchronize CUDA and reset the peak counters outside the latency timers.

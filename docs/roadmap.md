@@ -167,11 +167,13 @@ Step 4 adds live queue, active request, cancellation, and paged KV metrics. The 
 3. Compare native WSL and Docker under the same warmed workload. Document both setups, the request flow from HTTP through scheduler and cache to sampler, reproduction commands, measured tradeoffs, and the current single-GPU and model scope. Keep weights and raw benchmark data local. Publish compact benchmark summaries, a demo script, and regression tests with the repository.
 4. Use actual results in the portfolio write-up. For example, describe the continuous admission and GPU cache design, then give measured output tokens/sec and p95 TTFT relative to the named baseline at a stated concurrency.
 
+Step 3 records the FP16 `continuous-paged` comparison between native WSL and the GPU image, including the replay commands, throughput, latency, memory, and response checks. [Native WSL and Docker benchmark](../benchmarks/README.md#native-wsl-and-docker)
+
 **Release checklist**
 
 - [ ] Clean setup can run the CPU tests and Qwen GPU smoke test.
 - [ ] Greedy parity and mixed-length output isolation pass on the fixed fixtures.
 - [ ] A late request starts generating before an earlier long request finishes, including when streaming and non-streaming clients overlap.
 - [ ] Cancellation, failures, and slow clients leave the worker and cache usable for the next request.
-- [ ] The GPU container passes the same API smoke tests as native WSL.
+- [x] The GPU container passes the same API smoke tests as native WSL.
 - [ ] The README, architecture notes, demo, and benchmark report support the published claims.
