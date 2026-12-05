@@ -1,0 +1,218 @@
+<div id="mini-vllm-console" aria-label="MiniVLLM interface concept">
+  <style>
+    #mini-vllm-console {
+      color-scheme: light dark;
+      --surface: light-dark(#ffffff, #131a25);
+      --canvas: light-dark(#f5f7fa, #0e141e);
+      --text: light-dark(#172030, #eaf0f8);
+      --subtle: light-dark(#566578, #aebcd0);
+      --line: light-dark(#d9e0ea, #344154);
+      --brand: light-dark(#1c4dba, #abcbff);
+      --on-brand: light-dark(#fff, #0c244c);
+      --soft: light-dark(#eaf1fd, #223754);
+      background: var(--canvas);
+      border: 1px solid var(--line);
+      border-radius: 13px;
+      color: var(--text);
+      font: 14px/1.5 system-ui, sans-serif;
+      overflow: clip;
+    }
+    #mini-vllm-console *, #mini-vllm-console *::before { box-sizing: border-box; }
+    #mini-vllm-console [hidden] { display: none !important; }
+    #mini-vllm-console .top, #mini-vllm-console .card-head, #mini-vllm-console .actions {
+      display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+    }
+    #mini-vllm-console .top {
+      padding: 12px 20px; background: var(--surface); border-bottom: 1px solid var(--line);
+    }
+    #mini-vllm-console .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+    #mini-vllm-console .brand i { color: var(--brand); }
+    #mini-vllm-console nav { display: flex; flex-wrap: wrap; gap: 3px; margin-inline-start: 8px; }
+    #mini-vllm-console .preview { margin-inline-start: auto; color: var(--subtle); font-size: 12px; }
+    #mini-vllm-console .view { padding: 20px; }
+    #mini-vllm-console h2 { margin: 0 0 12px; font-size: 22px; font-weight: 650; }
+    #mini-vllm-console h3 { margin: 0; font-size: 15px; font-weight: 650; }
+    #mini-vllm-console p { margin: 0; }
+    #mini-vllm-console .grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
+    #mini-vllm-console .stack { display: grid; align-content: start; gap: 12px; min-width: 0; }
+    #mini-vllm-console .panel {
+      padding: 14px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface); min-width: 0;
+    }
+    #mini-vllm-console .card-head { justify-content: space-between; margin-bottom: 10px; }
+    #mini-vllm-console .muted { color: var(--subtle); }
+    #mini-vllm-console .small, #mini-vllm-console label span { font-size: 12px; }
+    #mini-vllm-console .fields { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-top: 9px; }
+    #mini-vllm-console label { display: grid; gap: 4px; max-width: 100%; }
+    #mini-vllm-console textarea, #mini-vllm-console input, #mini-vllm-console button { font: inherit; }
+    #mini-vllm-console textarea, #mini-vllm-console input {
+      padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; color: var(--text); background: var(--canvas);
+    }
+    #mini-vllm-console textarea { width: 100%; resize: vertical; }
+    #mini-vllm-console input { width: 96px; max-width: 100%; }
+    #mini-vllm-console button { color: inherit; padding: 6px 10px; border-radius: 6px; background: transparent; border: 1px solid transparent; }
+    #mini-vllm-console button[data-view][aria-pressed="true"] { background: var(--soft); color: var(--brand); }
+    #mini-vllm-console .run { background: var(--brand); color: var(--on-brand); font-weight: 600; }
+    #mini-vllm-console .run:disabled { opacity: .65; }
+    #mini-vllm-console .actions { margin-top: 11px; }
+    #mini-vllm-console .model { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+    #mini-vllm-console .response { min-height: 64px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #mini-vllm-console .stats { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 11px; margin: 0; }
+    #mini-vllm-console .stats dt { color: var(--subtle); font-size: 12px; }
+    #mini-vllm-console .stats dd { margin: 0; font-size: 18px; font-weight: 550; font-variant-numeric: tabular-nums; }
+    #mini-vllm-console ol { margin: 0; padding-inline-start: 19px; }
+    #mini-vllm-console li { margin-bottom: 6px; }
+    #mini-vllm-console li:last-child { margin-bottom: 0; }
+    #mini-vllm-console .results { display: grid; gap: 10px; }
+    #mini-vllm-console .comparison { margin: 5px 0; font-size: 18px; font-weight: 600; }
+    @media (max-width: 620px) {
+      #mini-vllm-console .grid { grid-template-columns: 1fr; }
+      #mini-vllm-console .view, #mini-vllm-console .top { padding: 12px; }
+      #mini-vllm-console nav { margin-inline-start: 0; }
+    }
+    @media (pointer: coarse) { #mini-vllm-console button { min-height: 44px; } }
+  </style>
+  <header class="top">
+    <span class="brand"><i data-lucide="cpu" aria-hidden="true"></i> MiniVLLM</span>
+    <nav aria-label="Console views">
+      <button type="button" data-view="playground" aria-pressed="true">Playground</button>
+      <button type="button" data-view="engine" aria-pressed="false">Engine</button>
+      <button type="button" data-view="benchmarks" aria-pressed="false">Benchmarks</button>
+    </nav>
+    <span class="preview">Interactive mockup</span>
+  </header>
+  <section class="view" data-panel="playground" aria-labelledby="mv-playground-title">
+    <h2 id="mv-playground-title">Inference playground</h2>
+    <div class="grid">
+      <div class="stack">
+        <section class="panel">
+          <div class="card-head">
+            <h3>Request</h3>
+            <span class="model muted small">Qwen2.5-1.5B-Instruct</span>
+          </div>
+          <label>
+            <span>Prompt</span>
+            <textarea rows="2" readonly>Explain KV caching in two sentences.</textarea>
+          </label>
+          <div class="fields">
+            <label><span>Max tokens</span><input type="number" value="128" readonly></label>
+            <label><span>Temperature</span><input type="number" value="0" readonly></label>
+          </div>
+          <div class="actions">
+            <button class="run" type="button">Play example</button>
+            <span class="muted small model">POST /generate/stream</span>
+          </div>
+        </section>
+        <section class="panel">
+          <div class="card-head"><h3>Response</h3><span class="muted small" data-status role="status">Example complete</span></div>
+          <p class="response" data-response>KV caching stores attention keys and values from earlier tokens so the model can reuse them. During generation, it computes and adds the new token’s keys and values each step.</p>
+        </section>
+      </div>
+      <aside class="stack" aria-label="Request and engine telemetry">
+        <section class="panel">
+          <div class="card-head"><h3>Request timing</h3><span class="muted small">Browser · example</span></div>
+          <dl class="stats">
+            <div><dt>First visible text</dt><dd data-first>120 ms</dd></div>
+            <div><dt>Total time</dt><dd data-total>0.8 s</dd></div>
+          </dl>
+        </section>
+        <section class="panel">
+          <div class="card-head"><h3>Engine activity</h3><span class="muted small">Server · example</span></div>
+          <dl class="stats">
+            <div><dt>Active requests</dt><dd data-active>0</dd></div>
+            <div><dt>Queue depth</dt><dd>0</dd></div>
+            <div><dt>KV blocks reserved</dt><dd data-reserved>0 / 1,024</dd></div>
+            <div><dt>Live KV tokens</dt><dd data-tokens>0</dd></div>
+          </dl>
+        </section>
+      </aside>
+    </div>
+  </section>
+  <section class="view" data-panel="engine" aria-labelledby="mv-engine-title" hidden>
+    <h2 id="mv-engine-title">Inside a request</h2>
+    <div class="grid">
+      <section class="panel">
+        <div class="card-head"><h3>Continuous paged backend</h3></div>
+        <ol>
+          <li><strong>FastAPI</strong> validates the request and sends it to a bounded queue.</li>
+          <li><strong>Scheduler</strong> admits waiting requests as capacity becomes available.</li>
+          <li><strong>Model runner</strong> prefills the prompt and decodes active sequences together.</li>
+          <li><strong>KV cache</strong> stores attention state in GPU blocks and releases them when a request ends.</li>
+          <li><strong>Sampler and stream</strong> select token IDs per request and publish decoded text fragments.</li>
+        </ol>
+      </section>
+      <section class="panel">
+        <div class="card-head"><h3>Three serving paths</h3></div>
+        <dl>
+          <dt><code>microbatch</code></dt><dd>Fixed batches for JSON generation.</dd>
+          <dt><code>continuous</code></dt><dd>Shared worker with dense caches.</dd>
+          <dt><code>continuous-paged</code></dt><dd>Shared worker with a GPU KV block pool.</dd>
+        </dl>
+      </section>
+    </div>
+  </section>
+  <section class="view" data-panel="benchmarks" aria-labelledby="mv-benchmarks-title" hidden>
+    <h2 id="mv-benchmarks-title">Measured benchmarks</h2>
+    <div class="results">
+      <section class="panel">
+        <h3>Interactive latency under staggered arrivals</h3>
+        <p class="comparison">779.8 ms fixed → 21.6 ms continuous</p>
+        <p class="muted">Median time to first visible SSE text. Fixed microbatch vs. continuous with dense KV, FP16 Qwen2.5-1.5B-Instruct, RTX 4080.</p>
+      </section>
+      <section class="panel">
+        <h3>Throughput in a simultaneous four-request burst</h3>
+        <p class="comparison">237.8 tok/s fixed → 161.0 tok/s continuous</p>
+        <p class="muted">Median output throughput. Fixed microbatch vs. continuous with dense KV, FP16 Qwen2.5-1.5B-Instruct, RTX 4080.</p>
+      </section>
+      <section class="panel">
+        <h3>Optimized paged KV gather with mixed prompt lengths</h3>
+        <p class="comparison">38.86 ms before → 27.80 ms after</p>
+        <p class="muted">Median per decode step across seven warmed rounds, with eight requests and automatic SDPA. FP16 Qwen2.5-1.5B-Instruct, RTX 4080.</p>
+      </section>
+    </div>
+  </section>
+</div>
+<script>
+  (() => {
+    const root = document.getElementById("mini-vllm-console");
+    const navigation = [...root.querySelectorAll("[data-view]")];
+    const panels = [...root.querySelectorAll("[data-panel]")];
+    navigation.forEach(button => button.addEventListener("click", () => {
+      navigation.forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+      panels.forEach(panel => { panel.hidden = panel.dataset.panel !== button.dataset.view; });
+    }));
+
+    const run = root.querySelector(".run");
+    const response = root.querySelector("[data-response]");
+    const status = root.querySelector("[data-status]");
+    const first = root.querySelector("[data-first]");
+    const total = root.querySelector("[data-total]");
+    const active = root.querySelector("[data-active]");
+    const reserved = root.querySelector("[data-reserved]");
+    const tokens = root.querySelector("[data-tokens]");
+    const sample = response.textContent;
+    run.addEventListener("click", () => {
+      run.disabled = true;
+      status.textContent = "Playing example";
+      response.textContent = "";
+      first.textContent = "—";
+      total.textContent = "—";
+      active.textContent = "1";
+      reserved.textContent = "9 / 1,024";
+      tokens.textContent = "12";
+      setTimeout(() => {
+        first.textContent = "120 ms";
+        response.textContent = sample.slice(0, sample.indexOf(".") + 1);
+        tokens.textContent = "32";
+      }, 120);
+      setTimeout(() => {
+        response.textContent = sample;
+        status.textContent = "Example complete";
+        total.textContent = "0.8 s";
+        active.textContent = "0";
+        reserved.textContent = "0 / 1,024";
+        tokens.textContent = "0";
+        run.disabled = false;
+      }, 800);
+    });
+  })();
+</script>
