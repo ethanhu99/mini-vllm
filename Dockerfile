@@ -1,22 +1,22 @@
-# Optional deployment image. Start with native WSL2 execution during development.
-# Align the CUDA base image with the CUDA-enabled PyTorch wheel you install.
-FROM nvidia/cuda:12.6.3-cudnn-runtime-ubuntu22.04
+# The CUDA-enabled Torch wheel installs its user-space CUDA libraries.
+FROM python:3.11.18-slim-bookworm
 
-ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends python3.11 python3-pip \
-    && rm -rf /var/lib/apt/lists/*
+RUN python -m pip --version \
+    && python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cu132 \
+        'torch==2.15.0+cu132'
+
 COPY pyproject.toml README.md ./
+COPY requirements-docker.txt ./
 COPY api ./api
 COPY engine ./engine
 COPY cache ./cache
 COPY monitoring ./monitoring
-COPY configs ./configs
-RUN python3.11 -m pip install --no-cache-dir --upgrade pip \
-    && python3.11 -m pip install --no-cache-dir .
+RUN python -m pip install --no-cache-dir --constraint requirements-docker.txt . \
+    && python -m pip check
 
 EXPOSE 8000
-CMD ["python3.11", "-m", "uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["python", "-m", "uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

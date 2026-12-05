@@ -11,10 +11,13 @@ The NVIDIA Windows driver provides GPU access inside WSL. Do not install a separ
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
+python -m pip --version
 python -m pip install --upgrade pip
 # Install the CUDA-enabled PyTorch wheel selected for this machine before the project.
 python -m pip install -e ".[dev]"
 ```
+
+If your virtual environment was created without pip, run `python -m ensurepip --upgrade` inside it.
 
 Check that PyTorch sees the GPU with `python -c "import torch; print(torch.cuda.is_available())"`. The project uses the CUDA runtime supplied by the selected PyTorch build; a separate CUDA Toolkit is only needed later for compiling custom CUDA code.
 
@@ -66,6 +69,30 @@ Run the dashboard after starting the server.
 
 Omit `--watch` for a single JSON snapshot. Use `--url` to point at a different `/metrics` endpoint.
 
+## GPU Docker image
+
+Use a Docker host with NVIDIA GPU passthrough and a driver that supports CUDA 13.2. The image installs Python 3.11.18 and PyTorch 2.15.0 with CUDA 13.2, then starts one Uvicorn worker with the default `continuous-paged` backend.
+
+```bash
+docker build -t mini-vllm:local .
+docker run --rm --gpus all mini-vllm:local python -c \
+  'import torch; print(torch.cuda.get_device_name(0)); print(torch.ones(1, device="cuda").item())'
+```
+
+With the benchmark Qwen snapshot already cached, mount the Hugging Face Hub cache so the snapshot's symlinks can still reach the shared weight blobs. `MINI_VLLM_MODEL` selects the snapshot for both model and tokenizer.
+
+```bash
+hf_hub_cache="${HF_HUB_CACHE:-${HF_HOME:-$HOME/.cache/huggingface}/hub}"
+qwen_model=models--Qwen--Qwen2.5-1.5B-Instruct
+qwen_revision=989aa7980e4cf806f80c7fef2b1adb7bc71aa306
+docker run --rm --gpus all -p 127.0.0.1:8000:8000 \
+  --mount "type=bind,src=${hf_hub_cache},dst=/hf-hub,readonly" \
+  -e HF_HUB_OFFLINE=1 -e "MINI_VLLM_MODEL=/hf-hub/${qwen_model}/snapshots/${qwen_revision}" \
+  mini-vllm:local
+```
+
+From another terminal, check `GET /health` and send a request to both generation routes using the examples above. The streaming request should end with `event: usage` and `event: done`.
+
 ## Next milestones
 
 1. Add a request/sequence representation and a simple FIFO scheduler.
@@ -85,4 +112,4 @@ Omit `--watch` for a single JSON snapshot. Use `--url` to point at a different `
 - `examples/`: small client examples.
 - `tests/`: reserved for unit and integration coverage as components are implemented.
 
-Model weights and benchmark results are local data and are intentionally ignored by Git. Docker is an optional packaging step; the initial `Dockerfile` is a starting point and requires GPU-enabled Docker support on the host.
+Model weights and benchmark results are local data and are intentionally ignored by Git.

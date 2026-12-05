@@ -39,6 +39,17 @@ def test_explicit_backend_selection(name, engine_type, paged, monkeypatch):
     assert routes._get_engine(api).config.use_paged_kv_cache is paged
 
 
+def test_model_source_can_be_overridden_for_a_mounted_snapshot(monkeypatch):
+    monkeypatch.setenv("MINI_VLLM_BACKEND", "continuous-paged")
+    monkeypatch.setenv("MINI_VLLM_MODEL", "/models/qwen-snapshot")
+    monkeypatch.setitem(
+        routes._BACKENDS, "continuous-paged", lambda config: SimpleNamespace(config=config)
+    )
+    api = SimpleNamespace(state=State({"engine": None}))
+
+    assert routes._get_engine(api).config.model_name == "/models/qwen-snapshot"
+
+
 @pytest.mark.parametrize(
     "options",
     [

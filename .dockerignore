@@ -1,0 +1,15 @@
+# Limit the build context to files copied into the serving image.
+**
+!Dockerfile
+!pyproject.toml
+!README.md
+!requirements-docker.txt
+!api/
+!api/**
+!cache/
+!cache/**
+!engine/
+!engine/**
+!monitoring/
+!monitoring/**
+**/__pycache__

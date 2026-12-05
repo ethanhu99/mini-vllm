@@ -162,17 +162,8 @@ Step 4 adds live queue, active request, cancellation, and paged KV metrics. The 
 
 ## 8. Package, verify, and publish
 
-1. Update the starter `Dockerfile` to explicitly install the tested CUDA-enabled Torch build and pin the working dependencies. The existing image installs the project without explicitly installing Torch. Use a base image with a compatible Python and runtime, a single Uvicorn worker for the GPU, and a mounted Hugging Face cache for model files. Verify host support for Docker Desktop and its WSL2 GPU backend before selecting the packaging host. [Docker Desktop Windows requirements](https://docs.docker.com/desktop/setup/install/windows-install/) · [Docker Desktop GPU passthrough](https://docs.docker.com/desktop/features/gpu/)
-2. After updating the image, verify that PyTorch sees the GPU inside the container before running the same JSON, SSE, timeout, and concurrency smoke tests. Stop the native API before starting the container so each benchmark has the GPU to itself.
-
-   ```bash
-   docker build -t mini-vllm:local .
-   docker run --rm --gpus all --entrypoint python3.11 mini-vllm:local \
-     -c 'import torch; print(torch.cuda.get_device_name(0))'
-   docker run --rm --gpus all -p 127.0.0.1:8000:8000 \
-     -e HF_HOME=/hf-cache -v mini-vllm-hf-cache:/hf-cache mini-vllm:local
-   ```
-
+1. Build the image with the tested CUDA-enabled Torch wheel and the pinned direct serving dependencies. See the [GPU Docker image instructions](../README.md#gpu-docker-image) for building and mounting the benchmark model snapshot.
+2. Verify that PyTorch can allocate a CUDA tensor inside the container, then run the same JSON, SSE, timeout, and concurrency smoke tests. Stop the native API before starting the container so each benchmark has the GPU to itself.
 3. Compare native WSL and Docker under the same warmed workload. Document both setups, the request flow from HTTP through scheduler and cache to sampler, reproduction commands, measured tradeoffs, and the current single-GPU and model scope. Keep weights and raw benchmark data local. Publish compact benchmark summaries, a demo script, and regression tests with the repository.
 4. Use actual results in the portfolio write-up. For example, describe the continuous admission and GPU cache design, then give measured output tokens/sec and p95 TTFT relative to the named baseline at a stated concurrency.
 

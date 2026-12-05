@@ -1,0 +1,5 @@
+# Direct serving dependencies from the RTX 4080 environment.
+fastapi==0.165.0
+safetensors==0.8.0
+transformers==5.24.1
+uvicorn==0.55.0

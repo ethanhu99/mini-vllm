@@ -70,6 +70,7 @@ def _get_engine(app) -> InferenceEngine | ContinuousInferenceEngine:
         if app.state.engine is None:
             backend = getenv("MINI_VLLM_BACKEND", _DEFAULT_BACKEND)
             config = EngineConfig(use_paged_kv_cache=backend == "continuous-paged")
+            config.model_name = getenv("MINI_VLLM_MODEL", config.model_name)
             app.state.engine = _BACKENDS[backend](config)
         return app.state.engine
 
