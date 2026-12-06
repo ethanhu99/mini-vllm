@@ -2,6 +2,8 @@
 
 An educational LLM inference server built in small, inspectable steps. The goal is to understand request scheduling, batching, KV-cache management, GPU execution, and serving—not to reproduce all of vLLM.
 
+In a mixed-load run on an RTX 4080 at 12 JSON requests per second, MiniVLLM's paged continuous backend delivered 189.1 output tokens/s with a p95 engine time to first token of 0.96 s. The case study covers the architecture, the fixed-microbatch baseline, and the Docker deployment. [Portfolio case study](docs/portfolio.md)
+
 ## Development environment
 
 Use **WSL2 + Ubuntu 22.04** on Windows, with Python 3.11. Develop and run directly in WSL first; add Docker once the local inference path works. Keep the checkout in the WSL Linux filesystem (for example, `~/projects/mini-vllm`).
@@ -92,13 +94,6 @@ docker run --rm --gpus all -p 127.0.0.1:8000:8000 \
 ```
 
 From another terminal, check `GET /health` and send a request to both generation routes using the examples above. The streaming request should end with `event: usage` and `event: done`.
-
-## Next milestones
-
-1. Add a request/sequence representation and a simple FIFO scheduler.
-2. Add a baseline KV cache, then block-based allocation and reuse.
-3. Batch active sequences and implement continuous scheduling.
-4. Measure time to first token, throughput under concurrency, and GPU memory.
 
 ## Project map
 

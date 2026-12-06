@@ -169,6 +169,8 @@ Step 4 adds live queue, active request, cancellation, and paged KV metrics. The 
 
 Step 3 records the FP16 `continuous-paged` comparison between native WSL and the GPU image, including the replay commands, throughput, latency, memory, and response checks. [Native WSL and Docker benchmark](../benchmarks/README.md#native-wsl-and-docker)
 
+Step 4 ties the request flow and measured admission timeline to the fixed-microbatch baseline, the mixed-load latency trade-off, and the Docker deployment results. [Portfolio case study](portfolio.md)
+
 **Release checklist**
 
 - [ ] Clean setup can run the CPU tests and Qwen GPU smoke test.
@@ -176,4 +178,4 @@ Step 3 records the FP16 `continuous-paged` comparison between native WSL and the
 - [ ] A late request starts generating before an earlier long request finishes, including when streaming and non-streaming clients overlap.
 - [ ] Cancellation, failures, and slow clients leave the worker and cache usable for the next request.
 - [x] The GPU container passes the same API smoke tests as native WSL.
-- [ ] The README, architecture notes, demo, and benchmark report support the published claims.
+- [x] The README, architecture notes, demo, and benchmark report support the published claims.

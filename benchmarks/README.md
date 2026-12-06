@@ -46,6 +46,24 @@ HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchma
   --cases concurrency-8 arrivals-12 --modes continuous-paged
 ```
 
+### Fixed microbatching and paged continuous batching
+
+The mixed JSON `arrivals-12` case ran FP16 Qwen2.5-1.5B-Instruct at revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306` on one RTX 4080 in WSL. Each backend ran one warmup and three measured trials of 48 requests. Each client replay reached the offered rate of 12 requests/s, and each backend completed all 144 timed requests. The backends had an eight-sequence limit. Fixed microbatching used a 10 ms batch collection window.
+
+| Serving backend | Median output tokens/s | p95 engine TTFT (s) | p95 inter-token time (ms) |
+| --- | ---: | ---: | ---: |
+| Fixed microbatching (`microbatch`) | 149.6 | 2.62 | 23 |
+| Dense continuous batching (`continuous`) | 148.3 | 2.15 | 109 |
+| Paged continuous batching (`continuous-paged`) | 189.1 | 0.96 | 104 |
+
+Replay the case from the repository root with the pinned snapshot cached locally.
+
+```bash
+HF_HUB_OFFLINE=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 .venv/bin/python -m benchmarks.benchmark \
+  benchmarks/results/qwen-arrivals-12.json --suite load --cases arrivals-12 \
+  --protocol json --modes microbatch continuous continuous-paged --warmups 1 --rounds 3
+```
+
 ## Queue, token timing, and GPU activity
 
 Shared benchmark reports include per-request timestamps relative to trial start and p50/p95 summaries in seconds. Client queue time runs from submission to the client executor to HTTP launch. Scheduled-to-launch delay also includes any delay before executor submission. Engine queue time runs from engine submission to prefill start and includes prompt preparation. Engine TTFT runs from engine submission to the first sampled token. Inter-token latency measures the time between consecutive sampled tokens, including a sampled EOS. For direct Transformers, first-token timing starts at the in-process request call and the client and engine queue summaries are empty.
