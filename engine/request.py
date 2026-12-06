@@ -36,6 +36,7 @@ class InferenceRequest:
     top_k: int | None = None
     top_p: float | None = None
     seed: int | None = None
+    chat: bool = False
 
     def start(self) -> None:
         if self.status is not RequestStatus.WAITING:

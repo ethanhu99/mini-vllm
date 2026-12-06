@@ -23,6 +23,15 @@ def test_sampling_options_require_a_continuous_backend(path, monkeypatch):
     assert response.json()["detail"] == "top_k, top_p, and seed require a continuous backend"
 
 
+@pytest.mark.parametrize("path", ["/generate", "/generate/stream"])
+def test_chat_prompts_require_a_continuous_backend(path, monkeypatch):
+    monkeypatch.setenv("MINI_VLLM_BACKEND", "microbatch")
+    monkeypatch.setattr(app, "state", State({"engine": None}))
+    response = TestClient(app).post(path, json={"prompt": "prompt", "chat": True})
+    assert response.status_code == 400
+    assert "Select Raw completion" in response.json()["detail"]
+
+
 @pytest.mark.parametrize(
     ("name", "engine_type", "paged"),
     [

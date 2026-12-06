@@ -26,6 +26,9 @@ dev = [
 where = ["."]
 include = ["api*", "engine*", "cache*", "monitoring*"]
 
+[tool.setuptools.package-data]
+api = ["demo/index.html", "demo/assets/*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

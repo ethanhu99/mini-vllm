@@ -153,6 +153,35 @@ def test_unset_backend_starts_paged_worker_on_first_seeded_request(path, monkeyp
     assert not engine._worker.is_alive()
 
 
+def test_chat_request_uses_tokenizer_template_only_when_selected(monkeypatch):
+    class ChatRunner(FakeRunner):
+        chat_template = "fixture"
+
+        def __call__(self, prompt, *, add_special_tokens=True):
+            assert (prompt, add_special_tokens) in [("A", True), ("B", False)]
+            return super().__call__(prompt)
+
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert messages == [{"role": "user", "content": "A"}]
+            assert not tokenize and add_generation_prompt
+            return "B"
+
+    runner = ChatRunner()
+    monkeypatch.setenv("MINI_VLLM_BACKEND", "continuous")
+    monkeypatch.setattr(app, "state", State({"engine": None}))
+    monkeypatch.setattr(continuous_engine, "ModelRunner", lambda config: runner)
+    with TestClient(app) as client:
+        raw = client.post("/generate", json={"prompt": "A", "max_tokens": 1})
+        assert raw.json()["text"] == "a "
+        chat = client.post("/generate/stream", json={"prompt": "A", "chat": True, "max_tokens": 1})
+        assert 'event: token\ndata: {"text": "b "}' in chat.text
+        runner.chat_template = None
+        unavailable = client.post("/generate", json={"prompt": "A", "chat": True})
+        assert unavailable.status_code == 400
+        assert "no chat template" in unavailable.json()["detail"]
+    assert runner.prefills == ["A", "B"]
+
+
 def test_late_streaming_request_gets_a_freed_slot_during_json_decode(worker, monkeypatch):
     engine, fake = worker
     monkeypatch.setattr(app, "state", State({"engine": engine}))

@@ -226,6 +226,17 @@ class ContinuousInferenceEngine:
         self._retire(handle, *abort)
         return True
 
+    def _prompt_ids(self, request: InferenceRequest) -> list[int]:
+        tokenizer = self.model_runner.tokenizer
+        if not request.chat:
+            return tokenizer(request.prompt).input_ids
+        formatted = tokenizer.apply_chat_template(
+            [{"role": "user", "content": request.prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return tokenizer(formatted, add_special_tokens=False).input_ids
+
     def _admit_one(self) -> None:
         with self._condition:
             if not self._pending or len(self._active) >= self.config.max_num_seqs:
@@ -236,7 +247,14 @@ class ContinuousInferenceEngine:
         request = handle.request
         try:
             if not handle.waited_for_cache:
-                request.prompt_token_ids = self.model_runner.tokenizer(request.prompt).input_ids
+                if request.chat and not getattr(self.model_runner.tokenizer, "chat_template", None):
+                    self._retire(
+                        handle,
+                        "error",
+                        ValueError("This model has no chat template. Select Raw completion."),
+                    )
+                    return
+                request.prompt_token_ids = self._prompt_ids(request)
             token_budget = len(request.prompt_token_ids) + request.max_tokens
             if token_budget > self.config.max_model_len:
                 self._retire(

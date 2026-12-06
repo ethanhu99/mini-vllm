@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Explore MiniVLLM, a single-GPU inference engine with continuous batching and a paged KV cache.">
+  <title>MiniVLLM · Inference Console</title>
+  <link rel="stylesheet" href="./assets/console.css">
+  <script type="module" src="./assets/console.js"></script>
+</head>
+<body data-mode="live" data-view="playground">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="#playground" data-live-only aria-label="MiniVLLM playground">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span> MiniVLLM
+      </a>
+      <a class="brand" href="#engine" data-portfolio-only aria-label="MiniVLLM portfolio">
+        <span class="brand-mark" aria-hidden="true">&gt;_</span> MiniVLLM
+      </a>
+      <nav aria-label="Main navigation">
+        <a href="#playground" data-view-link="playground" data-live-only aria-current="page">Playground</a>
+        <a href="#engine" data-view-link="engine">Engine</a>
+        <a href="#benchmarks" data-view-link="benchmarks">Benchmarks</a>
+      </nav>
+      <a class="source-link" href="https://github.com/ethanhu99/mini-vllm">GitHub <span aria-hidden="true">↗</span></a>
+    </div>
+  </header>
+
+  <main id="main" class="container" tabindex="-1">
+    <section class="view" id="view-playground" data-live-only aria-labelledby="playground-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">MiniVLLM / Console</p>
+          <h1 id="playground-heading">Inference playground</h1>
+          <p class="intro">Stream a response and watch the scheduler and KV cache as requests run.</p>
+        </div>
+        <form class="unlock" id="unlock-form" hidden>
+          <label for="passcode">Demo passcode</label>
+          <div class="inline-controls">
+            <input id="passcode" type="password" required autocomplete="off" spellcheck="false">
+            <button type="submit" class="primary">Unlock</button>
+          </div>
+          <p id="unlock-message" class="help" role="status"></p>
+        </form>
+      </div>
+
+      <div class="workspace">
+        <div class="workspace-main">
+          <form id="request-form" class="card request-card">
+            <div class="card-heading">
+              <h2>New request</h2>
+              <code>POST /generate/stream</code>
+            </div>
+            <fieldset id="request-controls" disabled>
+              <label for="prompt">Prompt</label>
+              <textarea id="prompt" rows="4" required>Explain how a KV cache speeds up language model inference in three sentences.</textarea>
+              <div class="presets" aria-label="Prompt presets">
+                <button class="chip" type="button" data-preset="cache">KV caching</button>
+                <button class="chip" type="button" data-preset="scheduler">Continuous batching</button>
+                <button class="chip" type="button" data-preset="python">Python example</button>
+              </div>
+              <div class="form-bottom">
+                <div class="generation-settings">
+                  <label>Max new tokens <input id="max-tokens" type="number" min="1" max="256" value="128" required></label>
+                  <label>Temperature <input id="temperature" type="number" min="0" max="2" step="any" value="0" required></label>
+                  <label>Prompt format <select id="prompt-format"><option value="chat">Chat</option><option value="raw">Raw completion</option></select></label>
+                </div>
+                <button class="primary" type="submit">Generate <span aria-hidden="true">→</span></button>
+              </div>
+            </fieldset>
+            <p id="request-error" role="alert" class="error" hidden></p>
+          </form>
+
+          <section class="card pair-card" aria-labelledby="pair-heading">
+            <div>
+              <h2 id="pair-heading">Continuous batching demo</h2>
+              <p>Start a long response, then send a short prompt while the first is streaming.</p>
+            </div>
+            <button type="button" id="run-pair" class="secondary" disabled>Run two requests</button>
+          </section>
+
+          <section class="results" aria-label="Responses">
+            <p id="pair-observation" class="observation" role="status" hidden></p>
+            <div id="responses" class="response-grid">
+              <div class="card empty-output">
+                <h2>Response</h2>
+                <p>Generated text and request timing will appear here.</p>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <aside class="card telemetry" aria-labelledby="telemetry-heading">
+          <div class="card-heading">
+            <h2 id="telemetry-heading">Engine activity</h2>
+            <span class="connection" id="connection" data-state="waiting">Connecting</span>
+          </div>
+          <p class="help">Server-wide snapshots · sampled once per second</p>
+          <dl class="metric-grid">
+            <div><dt>Queue depth</dt><dd id="queue-depth">—</dd></div>
+            <div><dt>Active requests</dt><dd id="active-requests">—</dd></div>
+          </dl>
+          <div class="telemetry-section">
+            <div class="metric-title"><h3>Paged KV cache</h3><span id="pool-count">—</span></div>
+            <progress id="pool-meter" max="1" value="0" aria-label="Reserved KV blocks" hidden></progress>
+            <dl class="metric-grid small-metrics">
+              <div><dt>Free blocks</dt><dd id="free-blocks">—</dd></div>
+              <div><dt>Live KV tokens</dt><dd id="live-tokens">—</dd></div>
+            </dl>
+          </div>
+          <div class="telemetry-section">
+            <h3>CUDA allocator</h3>
+            <dl class="metric-grid small-metrics">
+              <div><dt>Allocated</dt><dd id="gpu-current">—</dd></div>
+              <div><dt>Process peak</dt><dd id="gpu-peak">—</dd></div>
+            </dl>
+          </div>
+          <p class="telemetry-updated help" id="snapshot-time">Waiting for the first snapshot.</p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="view" id="view-engine" aria-labelledby="engine-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">MiniVLLM / Architecture</p>
+          <h1 id="engine-heading">Inside an inference request</h1>
+          <p class="intro">A single-GPU engine for Qwen2.5-1.5B-Instruct, built around continuous batching, paged KV storage, and per-request sampling.</p>
+        </div>
+        <a class="secondary" href="#playground" data-live-only>Open playground <span aria-hidden="true">→</span></a>
+      </div>
+      <div class="engine-grid">
+        <section class="card" aria-labelledby="path-heading">
+          <div class="card-heading"><h2 id="path-heading">Request lifecycle</h2></div>
+          <div class="stages">
+            <details open>
+              <summary><span>HTTP and streaming</span><code>FastAPI</code></summary>
+              <p>JSON and server-sent events submit to one bounded queue. A disconnected client signals cancellation so its work can be retired.</p>
+              <a href="https://github.com/ethanhu99/mini-vllm/blob/main/api/routes.py">Serving routes <span aria-hidden="true">↗</span></a>
+            </details>
+            <details>
+              <summary><span>Admission and scheduling</span><code>Worker</code></summary>
+              <p>The worker admits up to one waiting prompt per iteration as slots and KV capacity become available. Existing sequences keep advancing.</p>
+              <a href="https://github.com/ethanhu99/mini-vllm/blob/main/engine/continuous_engine.py">Continuous worker <span aria-hidden="true">↗</span></a>
+            </details>
+            <details>
+              <summary><span>Prefill and batched decode</span><code>ModelRunner</code></summary>
+              <p>Prefill processes the prompt and produces first-token logits. Decode groups active sequences, advancing each by one token per step.</p>
+              <a href="https://github.com/ethanhu99/mini-vllm/blob/main/engine/model_runner.py">Model runner <span aria-hidden="true">↗</span></a>
+            </details>
+            <details>
+              <summary><span>Paged key-value cache</span><code>GPU blocks</code></summary>
+              <p>Each request reserves blocks in a shared GPU pool. The runner gathers cached attention state and releases blocks on completion, cancellation, or failure.</p>
+              <a href="https://github.com/ethanhu99/mini-vllm/blob/main/cache/kv_cache.py">KV storage <span aria-hidden="true">↗</span></a>
+            </details>
+            <details>
+              <summary><span>Token selection and delivery</span><code>Sampler</code></summary>
+              <p>Each request applies its own sampling settings and random generator. The API publishes newly decoded text as it becomes available.</p>
+              <a href="https://github.com/ethanhu99/mini-vllm/blob/main/engine/sampling.py">Sampler <span aria-hidden="true">↗</span></a>
+            </details>
+          </div>
+        </section>
+
+        <section class="card replay" aria-labelledby="replay-heading">
+          <p class="eyebrow">Recorded benchmark</p>
+          <h2 id="replay-heading">Two requests, one worker</h2>
+          <p class="help">RTX 4080 · SSE · 12 requests/s · paged continuous</p>
+          <p class="replay-callout" id="replay-callout">This capture shows a second request reaching its first sampled token while the first request was still decoding.</p>
+          <div id="replay-plot" hidden>
+            <div id="timeline-tracks" class="timeline-tracks"></div>
+            <div id="timeline-axis" class="timeline-axis" aria-hidden="true"></div>
+            <ul class="legend" aria-label="Timeline legend">
+              <li><i class="queue"></i> Queue</li>
+              <li><i class="prefill"></i> Prefill to first token</li>
+              <li><i class="decode"></i> Decode</li>
+              <li>Vertical marks show sampled tokens</li>
+            </ul>
+            <div class="replay-controls">
+              <button id="replay-toggle" class="secondary" type="button">Play</button>
+              <label class="scrubber" for="replay-time">
+                <span>Elapsed engine time <output id="replay-value" for="replay-time">0 ms</output></span>
+                <input id="replay-time" type="range" min="0" max="500" value="0" step="1">
+              </label>
+            </div>
+            <p class="help" id="replay-state"></p>
+          </div>
+          <p class="help" id="replay-loading" role="status">Loading the captured timeline…</p>
+          <a href="https://github.com/ethanhu99/mini-vllm/blob/main/benchmarks/README.md#benchmark-report">Capture and reproduction <span aria-hidden="true">↗</span></a>
+        </section>
+      </div>
+
+      <p class="scheduled-note" data-portfolio-only>Live inference runs during scheduled demo sessions on the project’s RTX 4080. Explore the measured replay and benchmark results here anytime.</p>
+    </section>
+
+    <section class="view" id="view-benchmarks" aria-labelledby="benchmarks-heading">
+      <div class="page-heading">
+        <div>
+          <p class="eyebrow">MiniVLLM / Measurements</p>
+          <h1 id="benchmarks-heading">Serving benchmarks</h1>
+          <p class="intro">Compare throughput, response latency, and token cadence across the engine’s serving paths.</p>
+        </div>
+        <a class="secondary" href="https://github.com/ethanhu99/mini-vllm/tree/main/benchmarks">Benchmark harness <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="benchmark-grid">
+        <section class="card benchmark-card" aria-labelledby="mixed-heading">
+          <p class="eyebrow">Sustained workload</p>
+          <h2 id="mixed-heading">12 JSON requests per second</h2>
+          <p class="help">RTX 4080 · FP16 Qwen2.5-1.5B-Instruct · 48 requests per trial · one warmup and three measured trials per backend</p>
+          <div class="table-wrap" role="region" aria-label="Sustained workload comparison" tabindex="0">
+            <table>
+              <thead><tr><th scope="col">Serving backend</th><th scope="col">Output tok/s<br><small>Median</small></th><th scope="col">Engine TTFT<br><small>p95</small></th><th scope="col">Inter-token time<br><small>p95</small></th></tr></thead>
+              <tbody>
+                <tr><th scope="row">Fixed microbatch</th><td>149.6</td><td>2.62 s</td><td>23 ms</td></tr>
+                <tr><th scope="row">Dense continuous</th><td>148.3</td><td>2.15 s</td><td>109 ms</td></tr>
+                <tr class="featured-row"><th scope="row">Paged continuous</th><td>189.1</td><td>0.96 s</td><td>104 ms</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Paged continuous batching started responses sooner and served more tokens per second. Fixed microbatching produced shorter gaps between sampled tokens.</p>
+          <a href="https://github.com/ethanhu99/mini-vllm/blob/main/benchmarks/README.md#fixed-microbatching-and-paged-continuous-batching">Workload, model revision, and reproduction <span aria-hidden="true">↗</span></a>
+        </section>
+        <section class="card benchmark-card" aria-labelledby="burst-heading">
+          <p class="eyebrow">Burst workload</p>
+          <h2 id="burst-heading">Four simultaneous requests</h2>
+          <p class="help">RTX 4080 · FP16 Qwen2.5-1.5B-Instruct · seven measured rounds per backend</p>
+          <dl class="bar-chart" aria-label="Median output tokens per second">
+            <div><dt>Fixed microbatch</dt><dd><span style="--fill: 95.12%"></span><b>237.8</b></dd></div>
+            <div><dt>Dense continuous</dt><dd><span style="--fill: 64.4%"></span><b>161.0</b></dd></div>
+          </dl>
+          <p class="help">Median output tokens per second</p>
+          <p>All four requests fit in one fixed batch. Fixed microbatching led on throughput in this run.</p>
+          <a href="https://github.com/ethanhu99/mini-vllm/blob/main/benchmarks/qwen-rtx4080-continuous-baseline.json">Raw burst capture <span aria-hidden="true">↗</span></a>
+        </section>
+      </div>
+      <p class="help benchmark-footnote">Engine TTFT is measured from engine submission to the first sampled token. The playground reports elapsed browser time to first visible text.</p>
+    </section>
+  </main>
+
+  <footer class="site-footer container">
+    <span>MiniVLLM · Single-GPU inference</span>
+    <a href="https://github.com/ethanhu99/mini-vllm/blob/main/docs/architecture.md">Architecture docs <span aria-hidden="true">↗</span></a>
+  </footer>
+
+  <template id="response-template">
+    <article class="card output-card">
+      <div class="card-heading">
+        <div><h2 data-title></h2><p class="help request-description" data-description hidden></p></div>
+        <button class="secondary stop" type="button" data-stop>Stop</button>
+      </div>
+      <p class="request-status" data-status role="status">Sending request…</p>
+      <pre class="output" data-output aria-label="Generated text" tabindex="0"></pre>
+      <dl class="request-stats">
+        <div><dt>First visible text</dt><dd data-first>—</dd></div>
+        <div><dt>Total time</dt><dd data-elapsed>—</dd></div>
+        <div><dt>Input tokens</dt><dd data-input>—</dd></div>
+        <div><dt>Output tokens</dt><dd data-generated>—</dd></div>
+        <div><dt>Finish reason</dt><dd data-finish>—</dd></div>
+      </dl>
+      <p class="request-id help" data-id hidden></p>
+    </article>
+  </template>
+</body>
+</html>

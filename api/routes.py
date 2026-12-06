@@ -12,11 +12,12 @@ from threading import Event, Lock
 from time import monotonic, perf_counter
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from fastapi import Request as FastAPIRequest
 from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
+from api.demo_access import limit_generation
 from api.schemas import GenerateRequest, GenerateResponse
 from engine.config import EngineConfig
 from engine.continuous_engine import (
@@ -110,8 +111,8 @@ def _stream_usage(outcome: RequestMetrics, usage: GenerationUsage) -> str:
     return f"event: usage\ndata: {json.dumps(data)}\n\n"
 
 
-def _validate_sampling_backend(app, payload: GenerateRequest) -> None:
-    if payload.top_k is None and payload.top_p is None and payload.seed is None:
+def _validate_generation_backend(app, payload: GenerateRequest) -> None:
+    if not payload.chat and payload.top_k is None and payload.top_p is None and payload.seed is None:
         return
     engine = app.state.engine
     if engine is None:
@@ -120,9 +121,12 @@ def _validate_sampling_backend(app, payload: GenerateRequest) -> None:
     else:
         continuous = isinstance(engine, ContinuousInferenceEngine)
     if not continuous:
-        raise HTTPException(
-            status_code=400, detail="top_k, top_p, and seed require a continuous backend"
+        detail = (
+            "Chat prompts require a continuous backend. Select Raw completion to use this backend."
+            if payload.chat
+            else "top_k, top_p, and seed require a continuous backend"
         )
+        raise HTTPException(status_code=400, detail=detail)
 
 
 def _submit_continuous(
@@ -143,6 +147,7 @@ def _submit_continuous(
         top_k=payload.top_k,
         top_p=payload.top_p,
         seed=payload.seed,
+        chat=payload.chat,
     )
     return engine.submit(request, cancellation, stream=stream)
 
@@ -174,7 +179,8 @@ def health() -> dict[str, str]:
 
 
 @router.get("/metrics")
-def metrics(request: FastAPIRequest) -> dict[str, int | float]:
+def metrics(request: FastAPIRequest, response: Response) -> dict[str, int | float]:
+    response.headers["Cache-Control"] = "no-store"
     values = _get_metrics(request.app).snapshot()
     engine = request.app.state.engine
     values["model_loaded"] = int(engine is not None)
@@ -199,12 +205,14 @@ def metrics(request: FastAPIRequest) -> dict[str, int | float]:
 
 @router.post("/generate", response_model=GenerateResponse)
 async def generate(payload: GenerateRequest, request: FastAPIRequest) -> GenerateResponse:
+    if getattr(request.app.state, "demo_limits", False):
+        payload = limit_generation(payload)
     if not payload.prompt.strip():
         raise HTTPException(
             status_code=400,
             detail="prompt must contain at least one non-whitespace character",
         )
-    _validate_sampling_backend(request.app, payload)
+    _validate_generation_backend(request.app, payload)
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
@@ -277,12 +285,14 @@ async def generate_stream(
     payload: GenerateRequest,
     request: FastAPIRequest,
 ) -> StreamingResponse:
+    if getattr(request.app.state, "demo_limits", False):
+        payload = limit_generation(payload)
     if not payload.prompt.strip():
         raise HTTPException(
             status_code=400,
             detail="prompt must contain at least one non-whitespace character",
         )
-    _validate_sampling_backend(request.app, payload)
+    _validate_generation_backend(request.app, payload)
     started = perf_counter()
     try:
         engine = await _run_in_thread(_get_engine, request.app)
@@ -377,7 +387,11 @@ class _GenerationStreamingResponse(StreamingResponse):
     def __init__(
         self, content: AsyncGenerator[str, None], cancellation: Event, outcome: RequestMetrics
     ) -> None:
-        super().__init__(content, media_type="text/event-stream")
+        super().__init__(
+            content,
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
         self._events = content
         self.cancellation = cancellation
         self._outcome = outcome

@@ -1,0 +1,56 @@
+{
+  "mode": "continuous-paged",
+  "case": "arrivals-12",
+  "trial": 1,
+  "earlier_request": "request-1",
+  "later_request": "request-2",
+  "source": {
+    "capture": "qwen-step3-load-sse-rtx4080.json",
+    "sha256": "bb23ff3877aa3a47952d00d62b7b215c4f833e19a9ac97cc0ac3453f94164aa5",
+    "protocol": "sse",
+    "hardware": "NVIDIA GeForce RTX 4080",
+    "model": "Qwen/Qwen2.5-1.5B-Instruct",
+    "model_revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
+  },
+  "duration_ms": 500,
+  "requests": [
+    {
+      "id": "request-1",
+      "submitted_ms": 0.0,
+      "prefill_ms": 0.485,
+      "sampled_ms": [
+        15.728,
+        31.38,
+        46.754,
+        61.975,
+        76.841,
+        94.886,
+        128.919,
+        147.545,
+        169.467,
+        228.755,
+        247.061,
+        266.679
+      ]
+    },
+    {
+      "id": "request-2",
+      "submitted_ms": 83.845,
+      "prefill_ms": 95.574,
+      "sampled_ms": [
+        113.054,
+        148.414,
+        170.076,
+        229.275,
+        247.563,
+        267.548,
+        359.383,
+        392.32,
+        412.815,
+        435.668,
+        471.432,
+        491.521
+      ]
+    }
+  ]
+}

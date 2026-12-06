@@ -4,6 +4,8 @@ An educational LLM inference server built in small, inspectable steps. The goal 
 
 In a mixed-load run on an RTX 4080 at 12 JSON requests per second, MiniVLLM's paged continuous backend delivered 189.1 output tokens/s with a p95 engine time to first token of 0.96 s. The case study covers the architecture, the fixed-microbatch baseline, and the Docker deployment. [Portfolio case study](docs/portfolio.md)
 
+Start the server and open [the inference playground](http://127.0.0.1:8000/) to submit prompts, watch two requests stream concurrently, and inspect live engine activity. [Demo and portfolio hosting](docs/demo.md)
+
 ## Development environment
 
 Use **WSL2 + Ubuntu 22.04** on Windows, with Python 3.11. Develop and run directly in WSL first; add Docker once the local inference path works. Keep the checkout in the WSL Linux filesystem (for example, `~/projects/mini-vllm`).
@@ -57,6 +59,8 @@ Both continuous backends admit up to one new prompt per worker iteration, allow 
 
 With either continuous backend, both generation routes accept optional `top_k`, `top_p`, and `seed`. At positive temperatures, omitted filters use the model's generation defaults. Set `top_k=0` or `top_p=1` to disable the corresponding filter. A seed is an unsigned 64-bit integer that initializes the request's own random generator. Seeded sampling repeats with the same model scores and sampling settings. Changing the batch can change the model scores. With `temperature=0`, generation is greedy.
 
+Both continuous backends also accept `"chat": true` to format the prompt as a single user turn using the tokenizer's chat template. The playground selects Chat by default. Requests without the field use raw completion.
+
 Successful generations report `input_tokens`, `output_tokens`, and `finish_reason`. Streaming sends these fields in an `event: usage` record immediately before `event: done` with `data: [DONE]`. A sampled EOS counts as one output token and is omitted from the text. EOS wins if it lands on the last allowed token. Other requests that exhaust their token budget report `length`. A stream that fails reports an error event.
 
 ### Live metrics
@@ -98,6 +102,7 @@ From another terminal, check `GET /health` and send a request to both generation
 ## Project map
 
 - `api/`: FastAPI app, routes, and schemas.
+- `api/demo/`: browser playground, recorded request replay, and benchmark views.
 - `engine/`: model runner, inference engine, request state, scheduler, and sampling.
 - `cache/`: KV cache, block manager, and block table.
 - `benchmarks/`: benchmark, load test, and results helpers.
